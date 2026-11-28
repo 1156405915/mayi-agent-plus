@@ -1,7 +1,10 @@
 """原生 Word (.docx) 编译器（M4 深化版）：支持横竖版自适应分节、8列以上宽表自动横排、表格防跨页劈行、引用框及暗标纯黑白合规模式。"""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import re
+import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -701,8 +704,10 @@ def compile_markdown_to_docx(
         total_chars += len(text)
         _render_markdown_chapter(doc, text, merged_preset, workspace_dir=workspace_dir)
 
+    sanitize_docx_metadata(doc)
     output_docx.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(output_docx))
+    _strip_ooxml_app_signature(output_docx)
 
     landscape_sections = sum(1 for s in doc.sections if s.page_width > s.page_height)
     return {
@@ -715,3 +720,46 @@ def compile_markdown_to_docx(
         "table_count": len(doc.tables),
         "paragraph_count": len(doc.paragraphs),
     }
+
+
+def sanitize_docx_metadata(doc: Document) -> None:
+    """
+    执行 OOXML 核心属性零痕迹净化（Zero-Trace Sanitization）：
+    彻底清空 `python-docx` 默认写入的 `author`、`last_modified_by`、标题、备注等元数据，
+    并将创建/修改时间戳统一归零至固定基准时刻，杜绝暗标身份泄露与同源软件指纹特征。
+    """
+    cp = doc.core_properties
+    cp.author = ""
+    cp.last_modified_by = ""
+    cp.title = ""
+    cp.subject = ""
+    cp.keywords = ""
+    cp.comments = ""
+    cp.category = ""
+    cp.content_status = ""
+    cp.identifier = ""
+    cp.language = ""
+    cp.version = ""
+    cp.revision = 1
+    neutral_dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    cp.created = neutral_dt
+    cp.modified = neutral_dt
+
+
+def _strip_ooxml_app_signature(docx_path: Path) -> None:
+    """清理 `.docx` 压缩包内 `docProps/app.xml` 中的 `python-docx` 第三方生成器特征标签与单位字段。"""
+    tmp_zip = Path(tempfile.mktemp(suffix=".docx", dir=str(docx_path.parent)))
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zin, zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = zin.read(item.filename)
+                if item.filename == "docProps/app.xml":
+                    xml_txt = data.decode("utf-8", errors="replace")
+                    xml_txt = re.sub(r"<Application>.*?</Application>", "<Application>Microsoft Office Word</Application>", xml_txt)
+                    xml_txt = re.sub(r"<Company>.*?</Company>", "<Company></Company>", xml_txt)
+                    data = xml_txt.encode("utf-8")
+                zout.writestr(item, data)
+        tmp_zip.replace(docx_path)
+    except Exception:
+        if tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)

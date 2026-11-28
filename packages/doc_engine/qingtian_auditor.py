@@ -1,12 +1,15 @@
-"""合肥“青天大模型”技术标（施工组织设计）五维量化雷达与防篡改准入证引擎。
+"""合肥“青天大模型”技术标（施工组织设计）五维量化雷达、跨章数理勾稽、六维防雷同联动与全要素防篡改准入证引擎。
 
-参考依据：合肥市公管局《合肥公共资源交易大模型开发建设与应用管理暂行办法》（合公信〔2025〕82号）
-AI“类人”评审五大核心维度：
-1. 完整性（30分）：评标办法全覆盖、章节层级编号连续不断链、规划图表零缺漏；
-2. 针对性（25分）：紧扣工程特征与真实清单数据、严惩万能模板套话；
-3. 合规性（20分）：现行国行地标强条准确引用、拦截“按规范/达标即可”模糊逃避词、严守明暗标红线；
-4. 可落地性（15分）：定量工艺参数密度、关键工序“工程量÷工期→机械台班产能”匹配验算；
-5. 规范性（10分）：杜绝大段不分段“散文墙”、结构化表格承载、图表编号连续且无双重重复题注。
+法规与技术依据：
+1. 合肥市公管局《合肥公共资源交易大模型开发建设与应用管理暂行办法》（合公信〔2025〕82号及2026修订版）；
+2. 国家发改委等八部门《关于加快招标投标领域人工智能推广应用的实施意见》（发改法规〔2026〕195号）；
+3. 《中华人民共和国招标投标法实施条例》第四十条（异常一致与围串标防范）；
+4. 工程建设全文强制性通用规范体系（GB 55001~55038）、住建部令第37号、建办质〔2018〕31号。
+
+AI“类人”评审双层体系：
+- 顶层：招标文件《详细评审评分细则》法定采分点（`R-01 ~ R-N`）逐项核销 + “评定分离”优缺点定性模拟评语；
+- 底层：五大核心维度量化校准（满分 100：完整性 30 + 针对性 25 + 合规性 20 + 可落地性 15 + 规范性 10），
+  叠加单维 ≥75% 木桶底线约束与六维防雷同查重雷达一票否决。
 """
 from __future__ import annotations
 
@@ -17,7 +20,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .docx_auditor import IMAGE_LINK_RE, audit_markdown_drafts
+from .docx_auditor import DURATION_DAYS_RE, IMAGE_LINK_RE, audit_markdown_drafts
+from .similarity_radar import run_similarity_radar
 
 # 万能空洞套话词库：青天评标针对性审查重点扣分对象
 CLICHE_PHRASES = (
@@ -46,10 +50,67 @@ VAGUE_COPOUT_RE = re.compile(
     r"配备充足的?(?:机械|人员|设备)|合理安排(?:施工|工期|机械|人员))"
 )
 
-# 国家/行业/安徽及合肥地方现行技术标准与法规识别正则
+# 国家/行业/安徽及合肥地方现行技术标准与法规识别正则（含 GB 55XXX 全文强制通用规范）
 STANDARD_CODE_RE = re.compile(
     r"(?:GB(?:/T)?|CJJ(?:/T)?|JGJ(?:/T)?|JTG(?:/T)?|DB34(?:/T)?|CJ/T|NY/T|SL|DL/T|HJ)\s*[\d\-—\.]+|"
-    r"建设部令第\s*\d+\s*号|建质〔\d{4}〕\d+号|合治欠发〔\d{4}〕\d+号|合公信〔\d{4}〕\d+号"
+    r"(?:住建部|建设部)令第\s*\d+\s*号|建办?质〔\d{4}〕\d+号|合治欠发〔\d{4}〕\d+号|合公信〔\d{4}〕\d+号|"
+    r"发改法规〔\d{4}〕\d+号"
+)
+
+# 已废止/作废的旧版工程标准与法规黑名单（检出即触发合规红线阻断，防止专业失分与“同错串标预警”）
+DEPRECATED_STANDARDS_BLACKLIST: tuple[tuple[re.Pattern[str], str, str], ...] = (
+    (
+        re.compile(r"\bJGJ\s*46\s*[-—]\s*2005\b", re.IGNORECASE),
+        "JGJ 46-2005",
+        "已于2025-01-01正式废止，请替换为现行《施工现场临时用电安全技术标准》`JGJ/T 46-2024` 及通用强条 `GB 55034-2022`",
+    ),
+    (
+        re.compile(r"\bGB\s*50202\s*[-—]\s*2002\b", re.IGNORECASE),
+        "GB 50202-2002",
+        "已废止，请替换为现行 `GB 50202-2018` 及全文强制通用规范 `GB 55003-2021`",
+    ),
+    (
+        re.compile(r"\bGB\s*50204\s*[-—]\s*2002\b", re.IGNORECASE),
+        "GB 50204-2002",
+        "已废止，请替换为现行 `GB 50204-2015（2024年版）` 及全文强制通用规范 `GB 55008-2021`",
+    ),
+    (
+        re.compile(r"\bGB\s*50300\s*[-—]\s*2001\b", re.IGNORECASE),
+        "GB 50300-2001",
+        "已废止，请替换为现行《建筑工程施工质量验收统一标准》`GB 50300-2013`",
+    ),
+    (
+        re.compile(r"\bJGJ\s*120\s*[-—]\s*(?:99|1999)\b", re.IGNORECASE),
+        "JGJ 120-99",
+        "已废止，请替换为现行《建筑基坑支护技术规程》`JGJ 120-2012` 及 `GB 55003-2021`",
+    ),
+    (
+        re.compile(r"\bJTJ\s*034\s*[-—]\s*2000\b", re.IGNORECASE),
+        "JTJ 034-2000",
+        "已废止，路面基层标准请替换为 `JTG/T F20-2015` 或 `CJJ 1-2008`",
+    ),
+    (
+        re.compile(r"\bGB\s*50268\s*[-—]\s*(?:97|1997)\b", re.IGNORECASE),
+        "GB 50268-97",
+        "已废止，给水排水管道标准请替换为现行 `GB 50268-2008` 及 `GB 55026`/`GB 55027`",
+    ),
+    (
+        re.compile(r"建质\s*[〔\[（(]2009[〕\]）)]\s*87\s*号"),
+        "建质〔2009〕87号",
+        "已废止，危大工程管理依据必须更新为 `住建部令第37号` 与 `建办质〔2018〕31号`",
+    ),
+)
+
+# 技术暗标正文附加红线：拦截企业自称词与特殊暗号装饰符
+BLIND_DRAFT_EXTRA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?:我公司|我司|本公司|本集团|我集团|我局|本院)"),
+        "暗标严禁出现“我司/我公司/本集团/我局”等企业自称，请统一使用“投标人”或“项目部”",
+    ),
+    (
+        re.compile(r"[★☆◆◇▲△※㊣⊕]"),
+        "暗标严禁在正文或表格中使用 ★/◆/▲/※ 等特殊符号标记（易被判作暗号废标），请改为纯文字方括号如 `【危大】`",
+    ),
 )
 
 # 定量工程技术参数识别（百分比、强度、温度、尺寸偏差、仪器精度、机械吨位/功率、工期节点）
@@ -68,15 +129,29 @@ CAPACITY_CALC_RE = re.compile(
     r"产能(?:验算|校核|匹配|复核)|工效(?:验算|校核|匹配))"
 )
 
+DAY_SPAN_RE = re.compile(r"\bD(\d{1,4})\s*(?:—|--|-|~|～)\s*D(\d{1,4})\b")
+CAPACITY_DEFICIT_RE = re.compile(
+    r"日均[^\n。；;]{0,22}?(\d+(?:\.\d+)?)\s*(m³/d|m²/d|m/d|t/d)[^\n。；;]{0,48}?"
+    r"(?:合计|总产能|总工效|联铺产能|配置产能)[^\n。；;]{0,14}?(\d+(?:\.\d+)?)\s*\2"
+)
+
 HEADING_LINE_RE = re.compile(r"^(#{1,4})\s+(.+?)\s*$")
 H1_NUM_RE = re.compile(r"^第\s*(\d+)\s*章\b")
 SEC_NUM_RE = re.compile(r"^(\d+(?:\.\d+)+)\b")
 TABLE_CAPTION_LINE_RE = re.compile(r"^(\*{0,2})表\s*(\d+)[-.](\d+)\s+(.+?)(\*{0,2})$")
 FIG_CAPTION_LINE_RE = re.compile(r"^(\*{0,2})图\s*(\d+)[-.](\d+)\s+(.+?)(\*{0,2})$")
 
+DIMENSION_CAPS = {
+    "completeness": 30.0,
+    "specificity": 25.0,
+    "compliance": 20.0,
+    "feasibility": 15.0,
+    "normativity": 10.0,
+}
+
 
 def compute_drafts_sha256(draft_files: list[Path], workspace_dir: Path | None = None) -> str:
-    """计算全部章节草稿文件名与正文的确定性 SHA-256 摘要，防止质检通过后草稿被私自改动或跳检编译。"""
+    """计算全部章节草稿文件名与正文的确定性 SHA-256 摘要。"""
     hasher = hashlib.sha256()
     sorted_files = sorted(draft_files, key=lambda p: p.name)
     for fp in sorted_files:
@@ -93,6 +168,43 @@ def compute_drafts_sha256(draft_files: list[Path], workspace_dir: Path | None = 
     return hasher.hexdigest()
 
 
+def compute_release_bundle_sha256(
+    draft_files: list[Path],
+    workspace_dir: Path | None = None,
+    blind_mode: bool = False,
+) -> str:
+    """
+    计算交付全要素联合 SHA-256 摘要：
+    同时锁死 `drafts/*.md` 正文 + `assets/*.png` 配图二进制内容 + `00-facts.md`/`01-requirements.md` 基线 + `blind_mode` 模式。
+    防止签发准入证后私自替换彩色图片、修改事实基线或切换明暗标模式绕检导出。
+    """
+    hasher = hashlib.sha256()
+    hasher.update(f"drafts:{compute_drafts_sha256(draft_files, workspace_dir)}|blind:{int(bool(blind_mode))}".encode("utf-8"))
+    hasher.update(b"\x00")
+
+    if workspace_dir is not None:
+        ws = workspace_dir.resolve()
+        for base_doc in ("00-facts.md", "01-requirements.md"):
+            bfp = ws / base_doc
+            if bfp.is_file():
+                txt = bfp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").strip()
+                hasher.update(base_doc.encode("utf-8"))
+                hasher.update(b"\x00")
+                hasher.update(txt.encode("utf-8"))
+                hasher.update(b"\x00")
+
+        assets_dir = ws / "assets"
+        if assets_dir.is_dir():
+            for png in sorted(assets_dir.glob("*.png"), key=lambda p: p.name):
+                if png.name.startswith("_"):
+                    continue
+                img_digest = hashlib.sha256(png.read_bytes()).hexdigest()
+                hasher.update(f"asset:{png.name}:{img_digest}".encode("utf-8"))
+                hasher.update(b"\x00")
+
+    return hasher.hexdigest()
+
+
 def _extract_project_anchors(workspace_dir: Path | None) -> list[str]:
     """从 00-facts.md 或 01-requirements.md 提取项目专属地名、编号与精确工程量特征词，用于评估方案针对性。"""
     if workspace_dir is None:
@@ -103,19 +215,123 @@ def _extract_project_anchors(workspace_dir: Path | None) -> list[str]:
         if not fp.is_file():
             continue
         txt = fp.read_text(encoding="utf-8", errors="replace")
-        # 提取项目编号（如 2026BFJGZ50374）
         for code in re.findall(r"\b20\d{2}[A-Z]{3,8}\d{3,8}\b", txt):
             anchors.add(code)
-        # 提取带小数点的精确清单工程量（如 58128.470、917.78、8723.310）
         for qty in re.findall(r"\b\d{2,6}\.\d{2,3}\b", txt):
             if not qty.endswith(".00") and not qty.endswith(".000"):
                 anchors.add(qty.rstrip("0").rstrip("."))
             anchors.add(qty)
-        # 提取典型道路/交口/敏感管线专有名词
         for road in re.findall(r"[\u4e00-\u9fff]{2,5}(?:路|街|大道|地块|交口|支路)", txt):
             if road not in {"规划支路", "城市支路", "市政道路", "既有道路", "施工道路", "临时道路"}:
                 anchors.add(road)
     return sorted(a for a in anchors if len(a) >= 3)[:40]
+
+
+def extract_tender_rubric_codes(workspace_dir: Path | None) -> list[str]:
+    """从 `01-requirements.md` 提取声明的招标法定细分评分点编号（如 `R-01`、`R-02`），用于校验逐点核销完整性。"""
+    if workspace_dir is None:
+        return []
+    req_fp = workspace_dir / "01-requirements.md"
+    if not req_fp.is_file():
+        return []
+    txt = req_fp.read_text(encoding="utf-8", errors="replace")
+    return sorted(set(re.findall(r"\bR-\d{2,3}\b", txt)))
+
+
+def _extract_expected_duration_days(workspace_dir: Path | None) -> int | None:
+    """从 `01-requirements.md` 或 `00-facts.md` 自动识别招标上限总工期日历天。"""
+    if workspace_dir is None:
+        return None
+    for fname in ("01-requirements.md", "00-facts.md"):
+        fp = workspace_dir / fname
+        if fp.is_file():
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            found = {int(m) for m in DURATION_DAYS_RE.findall(txt)}
+            if len(found) == 1:
+                return next(iter(found))
+    return None
+
+
+def _audit_cross_chapter_consistency(
+    draft_files: list[Path],
+    workspace_dir: Path | None,
+    expected_duration_days: int | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    执行跨章节数理与进度勾稽核查：
+    1. 检查正文中所有 `D_start—D_end` 节点区间是否出现 `start > end` 倒挂，或 `end > 总工期上限` 越界；
+    2. 检查制图规格文件（`.workspace/charts_spec.json` 或 `charts.json`）中的甘特图 `total_days` 与任务结束日是否与招标总工期矛盾；
+    3. 检查产能验算式中是否出现“合计机械台班总产能 < 日均施工强度”的算账赤字硬伤。
+    """
+    errors: list[dict[str, Any]] = []
+    warns: list[dict[str, Any]] = []
+
+    for fp in sorted(draft_files, key=lambda p: p.name):
+        rel = (
+            fp.resolve().relative_to(workspace_dir.resolve()).as_posix()
+            if workspace_dir and fp.resolve().is_relative_to(workspace_dir.resolve())
+            else fp.name
+        )
+        raw = fp.read_text(encoding="utf-8", errors="replace")
+        for ln, line in enumerate(raw.splitlines(), start=1):
+            for s_str, e_str in DAY_SPAN_RE.findall(line):
+                s_day, e_day = int(s_str), int(e_str)
+                if s_day > e_day:
+                    errors.append({
+                        "file": rel,
+                        "line": ln,
+                        "severity": "error",
+                        "message": f"[青天跨章工期倒挂] 工期节点 `D{s_day}—D{e_day}` 起始日大于结束日！",
+                    })
+                elif expected_duration_days is not None and e_day > expected_duration_days:
+                    errors.append({
+                        "file": rel,
+                        "line": ln,
+                        "severity": "error",
+                        "message": (
+                            f"[青天跨章工期越界] 节点 `D{s_day}—D{e_day}` 超出本项目招标总工期上限 `{expected_duration_days} 日历天`！"
+                        ),
+                    })
+
+            for req_str, unit, cap_str in CAPACITY_DEFICIT_RE.findall(line):
+                req_val, cap_val = float(req_str), float(cap_str)
+                if cap_val < req_val:
+                    errors.append({
+                        "file": rel,
+                        "line": ln,
+                        "severity": "error",
+                        "message": (
+                            f"[青天产能验算赤字] 第 {ln} 行日均施工强度 `{req_val} {unit}` 大于拟投入机械合计产能 `{cap_val} {unit}`，"
+                            "资源配置无法支撑计划工期，请增配机械台数或调整作业天数！"
+                        ),
+                    })
+
+    if workspace_dir is not None and expected_duration_days is not None:
+        for spec_rel in (".workspace/charts_spec.json", "charts.json"):
+            spec_fp = workspace_dir / spec_rel
+            if not spec_fp.is_file():
+                continue
+            try:
+                spec_data = json.loads(spec_fp.read_text(encoding="utf-8"))
+                charts = spec_data.get("charts") if isinstance(spec_data, dict) and "charts" in spec_data else [spec_data]
+                for ch_item in charts:
+                    if not isinstance(ch_item, dict) or str(ch_item.get("type", "")).lower() != "gantt":
+                        continue
+                    tasks = ch_item.get("tasks") or []
+                    max_task_end = max((int(t.get("end") or 0) for t in tasks if isinstance(t, dict)), default=0)
+                    if max_task_end > expected_duration_days:
+                        errors.append({
+                            "file": spec_rel,
+                            "severity": "error",
+                            "message": (
+                                f"[青天图文口径打架] 横道图配置 `{spec_rel}` 中最晚工序结束于 `D{max_task_end}`，"
+                                f"超出招标总工期上限 `{expected_duration_days} 日历天`！"
+                            ),
+                        })
+            except (OSError, ValueError, TypeError):
+                pass
+
+    return errors, warns
 
 
 def run_qingtian_radar(
@@ -123,17 +339,18 @@ def run_qingtian_radar(
     workspace_dir: Path | None = None,
     blind_mode: bool = False,
     wall_of_text_limit: int = 330,
+    vault_dir: Path | None = None,
 ) -> dict[str, Any]:
     """
-    执行合肥“青天大模型”确定性五维雷达扫描。
-
-    输出结构包含：
-    - 五维算法基线得分（满分 100：完整性 30 + 针对性 25 + 合规性 20 + 可落地性 15 + 规范性 10）；
-    - `blocking_issues`：一票否决硬伤列表（存在任一硬伤则禁止签发准入证）；
-    - `warnings`：扣分改进建议列表（精确到文件与行号）；
-    - `chapter_metrics`：各章结构化密度、套话数、模糊词、国标数、散文墙段落数等客观画像。
+    执行合肥“青天大模型”确定性五维质量雷达 + 跨章数理勾稽 + 六维防雷同查重联合扫描。
     """
-    base_audit = audit_markdown_drafts(draft_files, workspace_dir=workspace_dir, blind_mode=blind_mode)
+    expected_days = _extract_expected_duration_days(workspace_dir)
+    base_audit = audit_markdown_drafts(
+        draft_files,
+        workspace_dir=workspace_dir,
+        blind_mode=blind_mode,
+        expected_duration_days=expected_days,
+    )
     blocking_issues: list[dict[str, Any]] = [
         item for item in base_audit["issues"] if item.get("severity") == "error"
     ]
@@ -145,13 +362,7 @@ def run_qingtian_radar(
         return {
             "passed_radar": False,
             "radar_score": 0.0,
-            "dimension_scores": {
-                "completeness": 0.0,
-                "specificity": 0.0,
-                "compliance": 0.0,
-                "feasibility": 0.0,
-                "normativity": 0.0,
-            },
+            "dimension_scores": {k: 0.0 for k in DIMENSION_CAPS},
             "blocking_issues": blocking_issues,
             "warnings": warnings,
             "chapter_metrics": [],
@@ -163,6 +374,7 @@ def run_qingtian_radar(
 
     total_cliches = 0
     total_vague_copouts = 0
+    total_deprecated_stds = 0
     total_wall_paragraphs = 0
     total_severe_walls = 0
     total_tables = 0
@@ -192,6 +404,7 @@ def run_qingtian_radar(
         ch_cliches: list[str] = []
         ch_copouts: list[dict[str, Any]] = []
         ch_walls: list[dict[str, Any]] = []
+        ch_deprecated: list[str] = []
         ch_standards = set(STANDARD_CODE_RE.findall(raw_text))
         total_standard_codes.update(ch_standards)
 
@@ -202,7 +415,6 @@ def run_qingtian_radar(
 
         ch_anchor_hits = [a for a in project_anchors if a in raw_text]
 
-        # 统计表格数（连续管道行记为 1 张表）与段落散文墙
         in_table = False
         in_code = False
         ch_table_count = 0
@@ -216,7 +428,6 @@ def run_qingtian_radar(
                 return
             start_ln = para_buf[0][0]
             joined = "".join(seg for _, seg in para_buf)
-            # 排除图片行、HTML 注释指令行与短题注行
             if joined.startswith("![") or joined.startswith("<!--"):
                 para_buf.clear()
                 return
@@ -239,7 +450,28 @@ def run_qingtian_radar(
             if in_code:
                 continue
 
-            # 识别管道表格块
+            # 0. 检查已废止/作废的旧工程规范标准与暗标特殊标记红线
+            for dep_pat, dep_code, dep_fix in DEPRECATED_STANDARDS_BLACKLIST:
+                if dep_pat.search(stripped):
+                    total_deprecated_stds += 1
+                    ch_deprecated.append(f"L{ln}:{dep_code}")
+                    blocking_issues.append({
+                        "file": rel_name,
+                        "line": ln,
+                        "severity": "error",
+                        "message": f"[青天合规红线·引用已废止标准] 检出作废标准 `{dep_code}`：{dep_fix}",
+                    })
+
+            if blind_mode and not stripped.startswith("<!--"):
+                for b_pat, b_msg in BLIND_DRAFT_EXTRA_PATTERNS:
+                    if b_pat.search(stripped):
+                        blocking_issues.append({
+                            "file": rel_name,
+                            "line": ln,
+                            "severity": "error",
+                            "message": f"[暗标红线拦截] {b_msg}（原文：`{stripped[:65]}`）",
+                        })
+
             if stripped.startswith("|") and stripped.endswith("|"):
                 _flush_paragraph()
                 if not in_table:
@@ -252,7 +484,7 @@ def run_qingtian_radar(
                 _flush_paragraph()
                 continue
 
-            # 1. 检查标题层级与编号断链（青天结构化抓取生死线）
+            # 1. 检查标题层级与编号断链
             hm = HEADING_LINE_RE.match(stripped)
             if hm:
                 _flush_paragraph()
@@ -316,7 +548,7 @@ def run_qingtian_radar(
                                 expected_h3_by_h2[h2_idx] = parts[2]
                 continue
 
-            # 2. 检查图片引用与双重题注缺陷（避免 docx_builder 自动 alt 题注 + 下方手写图题重复渲染）
+            # 2. 检查图片引用与双重题注缺陷
             img_matches = IMAGE_LINK_RE.findall(stripped)
             if img_matches:
                 _flush_paragraph()
@@ -378,7 +610,7 @@ def run_qingtian_radar(
                 ch_cliches.append(f"L{ln}:{cm}")
                 total_cliches += 1
 
-            # 5. 扫描无具体国标或无具体数值支撑的“按规范/达标即可”模糊逃避词（按分句逐一计量，防止长段合并漏计）
+            # 5. 扫描无具体国标或无具体数值支撑的“按规范/达标即可”模糊逃避词
             if VAGUE_COPOUT_RE.search(stripped):
                 if stripped.startswith("|"):
                     cells = [c.strip() for c in stripped.strip("|").split("|")]
@@ -402,7 +634,6 @@ def run_qingtian_radar(
                             total_vague_copouts += len(hits_in_clause)
                             ch_copouts.append({"line": ln, "snippet": clause.strip()[:85]})
 
-            # 普通正文行累积以检测大段散文墙（排除列表项与引用块）
             if stripped.startswith(("- ", "* ", "> ")) or re.match(r"^\d+\.\s+", stripped):
                 _flush_paragraph()
                 if len(re.sub(r"\s+", "", stripped)) > wall_of_text_limit + 40:
@@ -436,6 +667,7 @@ def run_qingtian_radar(
             "tables": ch_table_count,
             "standards_cited": sorted(ch_standards),
             "standard_count": len(ch_standards),
+            "deprecated_standards": ch_deprecated,
             "quant_param_hits": ch_quant_count,
             "capacity_calc_hits": ch_capacity_count,
             "project_anchor_hits": len(ch_anchor_hits),
@@ -445,9 +677,23 @@ def run_qingtian_radar(
             "wall_of_text_count": len(ch_walls),
         })
 
-    # 检查 assets/*.png 是否全部在正文中被引用，防止画了图漏插
+    # 跨章节数理与进度勾稽核查
+    consistency_errors, consistency_warns = _audit_cross_chapter_consistency(
+        draft_files, workspace_dir=workspace_dir, expected_duration_days=expected_days
+    )
+    blocking_issues.extend(consistency_errors)
+    warnings.extend(consistency_warns)
+
+    # 联动六维防雷同查重与异常一致雷达（含无历史库冷启动保护）
+    sim_report = run_similarity_radar(draft_files, workspace_dir=workspace_dir, vault_dir=vault_dir)
+    blocking_issues.extend(sim_report["blocking_issues"])
+    warnings.extend(sim_report["warnings"])
+
+    # 检查 assets/*.png 是否全部在正文中被引用，以及暗标下配图是否为纯黑白/纯灰度像素
     unused_assets: list[str] = []
     if workspace_dir is not None and (workspace_dir / "assets").is_dir():
+        from PIL import Image
+
         for png in sorted((workspace_dir / "assets").glob("*.png")):
             if png.name.startswith("_"):
                 continue
@@ -459,8 +705,26 @@ def run_qingtian_radar(
                     "severity": "warning",
                     "message": f"`assets/` 下的配图未被任何章节草稿引用：{rel_png}",
                 })
+            elif blind_mode:
+                try:
+                    with Image.open(png) as im:
+                        rgb_im = im.convert("RGB")
+                        extrema = rgb_im.getextrema()
+                        # 快速采样检查是否存在非灰阶彩色像素 (R != G or G != B)
+                        thumb = rgb_im.resize((min(240, rgb_im.width), min(240, rgb_im.height)))
+                        px_iter = thumb.get_flattened_data() if hasattr(thumb, "get_flattened_data") else thumb.getdata()
+                        colored_px = sum(1 for r, g, b in px_iter if max(r, g, b) - min(r, g, b) > 6)
+                        if colored_px > 0 and extrema:
+                            blocking_issues.append({
+                                "file": rel_png,
+                                "severity": "error",
+                                "message": (
+                                    f"[暗标彩图废标拦截] 配图 `{rel_png}` 检出彩色像素！技术暗标模式下所有插图必须加 `--blind` 渲染为纯黑白线条与斜线填充。"
+                                ),
+                            })
+                except Exception:
+                    pass
 
-    # 红线升级判定：模糊逃避词过多、严重散文墙过多、完全无产能验算将直接升级为阻断项
     if total_vague_copouts >= 3:
         blocking_issues.append({
             "file": "<global_compliance>",
@@ -500,24 +764,27 @@ def run_qingtian_radar(
     s_completeness -= min(6.0, len(unused_assets) * 2.0)
     s_completeness = max(0.0, round(s_completeness, 1))
 
-    # 2. 针对性 (25分)
+    # 2. 针对性 (25分) —— 联动冷启动套话率与跨项目雷同惩罚
     anchored_chapters = sum(1 for c in chapter_metrics if c["project_anchor_hits"] >= 2)
     anchor_ratio = anchored_chapters / n_ch if project_anchors else 1.0
     s_specificity = 25.0 * (0.55 + 0.45 * min(1.0, anchor_ratio / 0.8))
     s_specificity -= min(10.0, max(0, total_cliches - 2) * 1.2)
+    s_specificity -= min(8.0, sim_report["cold_start_boilerplate_hits"] * 1.5)
+    s_specificity -= min(12.0, sim_report["max_global_containment"] * 30.0)
     s_specificity = max(0.0, round(min(25.0, s_specificity), 1))
 
-    # 3. 合规性 (20分)
-    std_bonus_ratio = min(1.0, len(total_standard_codes) / max(3, n_ch + 2))
+    # 3. 合规性 (20分) —— 严惩废止标准与模糊词
+    valid_std_count = max(0, len(total_standard_codes) - total_deprecated_stds)
+    std_bonus_ratio = min(1.0, valid_std_count / max(3, n_ch + 2))
     s_compliance = 12.0 + 8.0 * std_bonus_ratio
-    s_compliance -= min(14.0, total_vague_copouts * 2.5)
+    s_compliance -= min(14.0, total_vague_copouts * 2.5 + total_deprecated_stds * 5.0)
     s_compliance = max(0.0, round(min(20.0, s_compliance), 1))
 
-    # 4. 可落地性 (15分)
+    # 4. 可落地性 (15分) —— 叠加跨章节工期与产能闭合核验
     quant_per_ch = total_quant_params / n_ch
     quant_ratio = min(1.0, quant_per_ch / 14.0)
     cap_ratio = min(1.0, total_capacity_calcs / 3.0) if n_ch >= 4 else min(1.0, (total_capacity_calcs + 1) / 2.0)
-    s_feasibility = 9.0 * quant_ratio + 6.0 * cap_ratio
+    s_feasibility = 9.0 * quant_ratio + 6.0 * cap_ratio - min(8.0, len(consistency_errors) * 4.0)
     s_feasibility = max(0.0, round(min(15.0, s_feasibility), 1))
 
     # 5. 规范性 (10分)
@@ -548,6 +815,7 @@ def run_qingtian_radar(
             "total_tables": total_tables,
             "unique_standards_count": len(total_standard_codes),
             "unique_standards": sorted(total_standard_codes)[:30],
+            "deprecated_standards_hits": total_deprecated_stds,
             "total_quant_params": total_quant_params,
             "total_capacity_calcs": total_capacity_calcs,
             "total_cliches": total_cliches,
@@ -556,17 +824,38 @@ def run_qingtian_radar(
             "duplicate_fig_captions": duplicate_fig_captions,
             "unused_assets": unused_assets,
         },
+        "similarity_radar": {
+            "passed_similarity": sim_report["passed_similarity"],
+            "cold_start_mode": sim_report["cold_start_mode"],
+            "project_key": sim_report["project_key"],
+            "style_variant_seed": sim_report["style_variant_seed"],
+            "vault_compared_projects": sim_report["vault_compared_projects"],
+            "max_global_containment": sim_report["max_global_containment"],
+            "max_global_skeleton_cosine": sim_report["max_global_skeleton_cosine"],
+            "total_cross_dup_sentences": sim_report["total_cross_dup_sentences"],
+            "cold_start_boilerplate_hits": sim_report["cold_start_boilerplate_hits"],
+            "intra_doc_dup_sentences": sim_report["intra_doc_dup_sentences"],
+            "image_collisions": sim_report["image_collisions"],
+        },
         "blocking_issues": blocking_issues,
         "warnings": warnings[:50],
         "chapter_metrics": chapter_metrics,
         "drafts_sha256": compute_drafts_sha256(draft_files, workspace_dir=workspace_dir),
+        "bundle_sha256": compute_release_bundle_sha256(
+            draft_files, workspace_dir=workspace_dir, blind_mode=blind_mode
+        ),
     }
 
 
-def parse_inspector_scorecard(review_md_path: Path) -> dict[str, Any]:
+def parse_inspector_scorecard(
+    review_md_path: Path,
+    expected_rubric_codes: list[str] | None = None,
+) -> dict[str, Any]:
     """
-    从青天质检子代理输出的 `03-qingtian-review.md` 中解析并校验结构化五维评分卡 JSON。
-    强制由服务端重新求和各分项得分并核查分值上限（30/25/20/15/10），杜绝模型心算误差或越界给分。
+    从青天质检子代理输出的 `03-qingtian-review.md` 中解析并校验结构化评分卡 JSON：
+    1. 重新求和校验五维分项得分与上限（30/25/20/15/10）；
+    2. 核查招标法定细分采分点（`rubric_items`，若 `01-requirements.md` 定义了 `R-01~Rn`）是否逐项核销且单项得分率 ≥75%；
+    3. 提取“评定分离”定性优缺点模拟评语（`qualitative_review`）。
     """
     if not review_md_path.is_file():
         raise FileNotFoundError(f"未找到青天评标质检报告文件: {review_md_path.name}，请先派发 inspector 子代理完成评审。")
@@ -581,15 +870,8 @@ def parse_inspector_scorecard(review_md_path: Path) -> dict[str, Any]:
 
     raw_card = json.loads(json_blocks[-1])
     scores = raw_card.get("scores") or {}
-    caps = {
-        "completeness": 30.0,
-        "specificity": 25.0,
-        "compliance": 20.0,
-        "feasibility": 15.0,
-        "normativity": 10.0,
-    }
     normalized_scores: dict[str, float] = {}
-    for key, max_val in caps.items():
+    for key, max_val in DIMENSION_CAPS.items():
         if key not in scores:
             raise ValueError(f"青天评分卡缺少必选维度字段: `scores.{key}`")
         val = float(scores[key])
@@ -601,6 +883,38 @@ def parse_inspector_scorecard(review_md_path: Path) -> dict[str, Any]:
     blocking_defects = [str(x).strip() for x in (raw_card.get("blocking_defects") or []) if str(x).strip()]
     chapter_rework = list(raw_card.get("chapter_rework") or [])
 
+    # 核查招标文件法定细分采分点核销台账（若存在）
+    rubric_items = list(raw_card.get("rubric_items") or [])
+    seen_codes: set[str] = set()
+    for r_item in rubric_items:
+        if not isinstance(r_item, dict):
+            continue
+        rid = str(r_item.get("id") or "").strip()
+        if rid:
+            seen_codes.add(rid)
+        max_s = float(r_item.get("max_score") or 0.0)
+        got_s = float(r_item.get("awarded_score") or 0.0)
+        if max_s > 0 and (got_s / max_s) < 0.75:
+            blocking_defects.append(
+                f"[招标法定评分项失分阻断] 评分项 `{rid} {r_item.get('title', '')}` 仅得 {got_s}/{max_s} 分（低于75%底线），请补强实质性响应内容"
+            )
+
+    if expected_rubric_codes and rubric_items:
+        missing_codes = [c for c in expected_rubric_codes if c not in seen_codes]
+        if missing_codes:
+            blocking_defects.append(
+                f"[招标评分表核销缺漏] `01-requirements.md` 中声明的法定评分项未在评分卡中逐项核销：{', '.join(missing_codes)}"
+            )
+
+    qual_raw = raw_card.get("qualitative_review") or {}
+    qualitative_review = {
+        "strengths": [str(s).strip() for s in (qual_raw.get("strengths") or []) if str(s).strip()],
+        "weaknesses": [str(w).strip() for w in (qual_raw.get("weaknesses") or []) if str(w).strip()],
+        "separation_verdict": str(qual_raw.get("separation_verdict") or "RECOMMENDED"),
+    }
+    if qualitative_review["separation_verdict"].upper() == "RISKY":
+        blocking_defects.append("[评定分离定性风险阻断] 质检官定性评估存在明显竞争短板（separation_verdict=RISKY），需消除缺点项后再签发")
+
     return {
         "inspector": str(raw_card.get("inspector") or "hefei-qingtian-inspector"),
         "scores": normalized_scores,
@@ -608,6 +922,8 @@ def parse_inspector_scorecard(review_md_path: Path) -> dict[str, Any]:
         "verdict": str(raw_card.get("verdict") or ("PASS" if recomputed_total >= 90.0 and not blocking_defects else "REWORK")),
         "blocking_defects": blocking_defects,
         "chapter_rework": chapter_rework,
+        "rubric_items": rubric_items,
+        "qualitative_review": qualitative_review,
     }
 
 
@@ -617,12 +933,13 @@ def certify_qingtian_quality(
     review_rel_path: str = "03-qingtian-review.md",
     min_score: float = 90.0,
     blind_mode: bool = False,
+    vault_dir: Path | None = None,
 ) -> dict[str, Any]:
     """
-    综合确定性青天雷达与独立 AI 类人评标专家评分卡执行终审裁决：
-    - 仅当确定性雷达 `0` 硬伤、AI 质检官 `0` 阻断缺陷、且加权校准综合得分 >= `min_score`（默认 90 分）时，
-      签发与当前草稿 SHA-256 强绑定的 `.workspace/qingtian_certificate.json` 准入证；
-    - 任一条件不满足时立即清除旧准入证，返回精准返工清单驱动打回重修。
+    综合确定性青天五维雷达、六维防雷同查重与独立 AI 类人评标专家评分卡执行终审裁决：
+    - 逐维度执行木桶防虚高校准（$S_d = \\min(S_{\\text{AI},d}, 0.65 S_{\\text{AI},d} + 0.35 S_{\\text{radar},d})$），且单维得分率必须 ≥75%；
+    - 确定性雷达 `0` 硬伤、防雷同雷达 `0` 撞车、AI 质检官 `0` 阻断缺陷、且校准总分 >= `min_score`（默认 90 分）；
+    - 达标后签发与全要素 `bundle_sha256` 强绑定的 `.workspace/qingtian_certificate.json` 准入证。
     """
     workspace_dir = workspace_dir.resolve()
     ws_meta = workspace_dir / ".workspace"
@@ -630,12 +947,18 @@ def certify_qingtian_quality(
     cert_path = ws_meta / "qingtian_certificate.json"
     radar_path = ws_meta / "qingtian_radar.json"
 
-    radar = run_qingtian_radar(draft_files, workspace_dir=workspace_dir, blind_mode=blind_mode)
+    radar = run_qingtian_radar(
+        draft_files,
+        workspace_dir=workspace_dir,
+        blind_mode=blind_mode,
+        vault_dir=vault_dir,
+    )
     radar_path.write_text(json.dumps(radar, ensure_ascii=False, indent=2), encoding="utf-8")
 
     review_path = (workspace_dir / review_rel_path).resolve()
+    expected_codes = extract_tender_rubric_codes(workspace_dir)
     try:
-        ai_card = parse_inspector_scorecard(review_path)
+        ai_card = parse_inspector_scorecard(review_path, expected_rubric_codes=expected_codes)
     except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
         if cert_path.exists():
             cert_path.unlink()
@@ -647,14 +970,28 @@ def certify_qingtian_quality(
             "radar_blocking_issues": radar["blocking_issues"],
         }
 
-    # 防虚高融合裁决：若底层确定性雷达分偏低，将自动拉低综合得分，防止模型当“老好人”放水
+    # 分维度木桶防虚高校准 + 单维 ≥75% 底线约束
+    calibrated_dimensions: dict[str, float] = {}
+    dimension_floor_violations: list[str] = []
+    for dim, cap in DIMENSION_CAPS.items():
+        ai_d = ai_card["scores"][dim]
+        rad_d = radar["dimension_scores"][dim]
+        cal_d = round(min(ai_d, ai_d * 0.65 + rad_d * 0.35), 2)
+        calibrated_dimensions[dim] = cal_d
+        floor_val = round(cap * 0.75, 2)
+        if cal_d < floor_val:
+            dimension_floor_violations.append(
+                f"维度 `{dim}` 校准得分 {cal_d}/{cap} 低于单项75%木桶底线（{floor_val}分）"
+            )
+
     ai_score = ai_card["ai_total_score"]
     radar_score = radar["radar_score"]
-    calibrated_score = round(min(ai_score, ai_score * 0.65 + radar_score * 0.35), 1)
+    calibrated_score = round(sum(calibrated_dimensions.values()), 1)
 
+    all_ai_defects = list(ai_card["blocking_defects"]) + dimension_floor_violations
     passed = (
         len(radar["blocking_issues"]) == 0
-        and len(ai_card["blocking_defects"]) == 0
+        and len(all_ai_defects) == 0
         and calibrated_score >= min_score
     )
 
@@ -664,13 +1001,18 @@ def certify_qingtian_quality(
         "final_score": calibrated_score,
         "ai_score": ai_score,
         "radar_score": radar_score,
+        "calibrated_dimension_scores": calibrated_dimensions,
         "ai_dimension_scores": ai_card["scores"],
         "radar_dimension_scores": radar["dimension_scores"],
+        "similarity_radar": radar["similarity_radar"],
+        "qualitative_review": ai_card["qualitative_review"],
+        "rubric_items_count": len(ai_card["rubric_items"]),
         "radar_blocking_issues": radar["blocking_issues"],
-        "ai_blocking_defects": ai_card["blocking_defects"],
+        "ai_blocking_defects": all_ai_defects,
         "chapter_rework": ai_card["chapter_rework"],
         "radar_warnings": radar["warnings"][:25],
         "drafts_sha256": radar["drafts_sha256"],
+        "bundle_sha256": radar["bundle_sha256"],
         "review_file": review_rel_path,
         "blind_mode": blind_mode,
         "certified_at": int(time.time()),
@@ -689,12 +1031,13 @@ def verify_qingtian_release_gate(
     draft_files: list[Path],
     min_score: float = 90.0,
     blind_mode: bool = False,
+    vault_dir: Path | None = None,
 ) -> dict[str, Any]:
     """
     在 `compile_word.py` 编译导出原生 `.docx` 前执行的硬性准入锁死校验：
-    1. 核验 `.workspace/qingtian_certificate.json` 是否存在且 `passed == True`、`final_score >= min_score`；
-    2. 实时重算当前 `drafts/*.md` 的 SHA-256，若质检后草稿被修改过哪怕 1 个字符，立即拒绝编译；
-    3. 实时复跑一次确定性青天雷达，确保不存在任何硬红线漏网。
+    1. 核验 `.workspace/qingtian_certificate.json` 有效且 `final_score >= min_score`；
+    2. 核验全要素 `bundle_sha256`（含草稿、配图、需求基线与明暗标开关），任何一处篡改立即拒编；
+    3. 实时复跑一次五维质量雷达 + 六维防雷同查重雷达，确保零硬红线漏网。
     """
     workspace_dir = workspace_dir.resolve()
     cert_path = workspace_dir / ".workspace" / "qingtian_certificate.json"
@@ -719,21 +1062,31 @@ def verify_qingtian_release_gate(
             "reason": f"【青天质检门禁拦截】当前得分 {cert.get('final_score')} 未达准入标准 {min_score} 分或存在未消除红线，禁止导出 Word。",
         }
 
-    current_sha = compute_drafts_sha256(draft_files, workspace_dir=workspace_dir)
-    if cert.get("drafts_sha256") != current_sha:
+    current_drafts_sha = compute_drafts_sha256(draft_files, workspace_dir=workspace_dir)
+    current_bundle_sha = compute_release_bundle_sha256(
+        draft_files, workspace_dir=workspace_dir, blind_mode=blind_mode
+    )
+    if cert.get("drafts_sha256") != current_drafts_sha or (
+        cert.get("bundle_sha256") and cert.get("bundle_sha256") != current_bundle_sha
+    ):
         return {
             "passed": False,
             "reason": (
-                "【青天质检门禁拦截】检测到章节草稿在质检签发后发生了内容变更（SHA-256 摘要不一致）！"
-                "修改草稿后必须重新执行青天质检复审与 `--mode certify` 签发最新准入证，严禁改后跳检直接编译。"
+                "【青天质检门禁拦截】检测到章节草稿、配图资产或明暗标模式在质检签发后发生了变更（SHA-256 摘要不一致）！"
+                "修改草稿或配图后必须重新执行青天质检复审与 `--mode certify` 签发最新准入证，严禁改后跳检直接编译。"
             ),
         }
 
-    live_radar = run_qingtian_radar(draft_files, workspace_dir=workspace_dir, blind_mode=blind_mode)
+    live_radar = run_qingtian_radar(
+        draft_files,
+        workspace_dir=workspace_dir,
+        blind_mode=blind_mode,
+        vault_dir=vault_dir,
+    )
     if live_radar["blocking_issues"]:
         return {
             "passed": False,
-            "reason": f"【青天质检门禁拦截】实时复检发现 {len(live_radar['blocking_issues'])} 项硬伤未消除",
+            "reason": f"【青天质检门禁拦截】实时复检发现 {len(live_radar['blocking_issues'])} 项硬伤或查重红线未消除",
             "blocking_issues": live_radar["blocking_issues"],
         }
 
@@ -742,5 +1095,6 @@ def verify_qingtian_release_gate(
         "final_score": cert["final_score"],
         "ai_score": cert.get("ai_score"),
         "radar_score": cert.get("radar_score"),
-        "drafts_sha256": current_sha,
+        "drafts_sha256": current_drafts_sha,
+        "bundle_sha256": current_bundle_sha,
     }

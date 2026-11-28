@@ -1,15 +1,19 @@
-"""文档草稿与成品 Word 确定性质量体检器（M4 深化版）：覆盖大纲缺章对齐、关键工期口径交叉核对、暗标红线扫描与成品版式检验。"""
+"""文档草稿与成品 Word 确定性质量体检器（M6+ 青天深化版）：覆盖大纲对齐、工期口径、暗标全要素（正文/表格/彩图/OOXML属性）零痕迹审计与防弹窗死锁测页。"""
 from __future__ import annotations
 
+import io
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
 from docx import Document
+from docx.oxml.ns import qn
+from PIL import Image
 
 PLACEHOLDER_PATTERNS = [
     (re.compile(r"\b(?:TODO|TBD|FIXME)\b", re.IGNORECASE), "残留英文待办占位符 (TODO/TBD/FIXME)"),
@@ -19,8 +23,10 @@ PLACEHOLDER_PATTERNS = [
 
 BLIND_BID_FORBIDDEN_PATTERNS = [
     (re.compile(r"(?:我司名称|投标人名称|编制单位)\s*[:：]\s*\S+"), "暗标疑似泄露投标单位署名信息"),
+    (re.compile(r"(?:我公司|我司|本公司|本集团|我集团|我局|本院)"), "暗标严禁出现“我司/我公司/本集团”等自称词，请统一改为“投标人”或“项目部”"),
     (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "暗标正文疑似出现真实手机号码"),
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "暗标正文疑似出现电子邮箱地址"),
+    (re.compile(r"[★☆◆◇▲△※㊣⊕]"), "暗标严禁出现 ★/◆/▲/※ 等特殊暗号装饰符号"),
 ]
 
 IMAGE_LINK_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
@@ -40,7 +46,7 @@ def audit_markdown_drafts(
     1. 占位符、最低字数、一级标题规范与图片断链检查；
     2. 对照 `02-plan.md`（若存在）核查规划的 `drafts/*.md` 是否全部落盘无缺漏；
     3. 跨章节总工期（`XX 日历天`）口径前后一致性核查；
-    4. 暗标模式（`blind_mode=True`）下的署名/手机号/邮箱红线扫描。
+    4. 暗标模式（`blind_mode=True`）下的署名/自称/手机号/邮箱/特殊暗号符号红线扫描。
     """
     issues: list[dict[str, Any]] = []
     chapter_stats: list[dict[str, Any]] = []
@@ -55,7 +61,6 @@ def audit_markdown_drafts(
             "chapters": [],
         }
 
-    # 若工作区存在 02-plan.md，自动比对规划声明的章节文件是否齐全
     if workspace_dir is not None:
         plan_file = workspace_dir / "02-plan.md"
         if plan_file.is_file():
@@ -74,7 +79,6 @@ def audit_markdown_drafts(
                         "message": f"`02-plan.md` 中规划的章节文件尚未生成落盘：{req_rel}",
                     })
 
-        # 若未显式传入 expected_duration_days，尝试从 01-requirements.md 自动识别唯一标准总工期
         if expected_duration_days is None:
             req_file = workspace_dir / "01-requirements.md"
             if req_file.is_file():
@@ -139,7 +143,7 @@ def audit_markdown_drafts(
                         "message": f"{reason}：{line.strip()[:80]}",
                     })
 
-            if blind_mode:
+            if blind_mode and not line.strip().startswith("<!--"):
                 for b_pat, b_reason in BLIND_BID_FORBIDDEN_PATTERNS:
                     if b_pat.search(line):
                         issues.append({
@@ -180,20 +184,26 @@ def audit_markdown_drafts(
     }
 
 
-def measure_real_page_count(docx_path: Path, timeout_sec: int = 120) -> dict[str, Any]:
-    """
-    调用本机真实排版引擎测量 .docx 实际页数。
+def _kill_process_tree_win32(pid: int) -> None:
+    """在 Windows 下强制回收超时阻塞的 COM 宿主子进程树，防止首次激活弹窗锁死文件。"""
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
 
-    M5 实战教训：按字符数粗估（偏高 20%）与智能体自写几何估算（偏低 10%）都不可靠，
-    招标“≤N 页”属于硬性红线，必须以真实排版结果为准。
-    优先级：Windows Word COM（与评标专家打开效果一致）→ LibreOffice 转 PDF 计页 → 不可用。
-    返回 {"pages": int | None, "engine": str, "error": str | None}，测量失败不抛异常。
+
+def measure_real_page_count(docx_path: Path, timeout_sec: int = 35) -> dict[str, Any]:
+    """
+    调用本机真实排版引擎测量 .docx 实际页数（内置短超时 + 进程树强杀防首次激活弹窗死锁兜底）。
+    优先级：Windows Word/WPS COM → LibreOffice 转 PDF 计页 → 不可用。
     """
     docx_path = Path(docx_path).resolve()
     errors: list[str] = []
 
     if sys.platform == "win32":
-        # 通过 PowerShell 驱动 COM，避免给运行时额外引入 pywin32 依赖；只读打开，不改动成品。
         ps_path = str(docx_path).replace("'", "''")
         ps = (
             "$ErrorActionPreference='Stop';"
@@ -202,16 +212,26 @@ def measure_real_page_count(docx_path: Path, timeout_sec: int = 120) -> dict[str
             "Write-Output ('PAGES=' + $d.ComputeStatistics(2));"
             "try{$d.Close(0)}catch{}}finally{try{$w.Quit()}catch{}}"
         )
+        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                capture_output=True, text=True, timeout=timeout_sec,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
             )
-            m = re.search(r"PAGES=(\d+)", proc.stdout or "")
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
+            m = re.search(r"PAGES=(\d+)", stdout or "")
             if m:
                 return {"pages": int(m.group(1)), "engine": "word_com", "error": None}
-            errors.append(f"word_com: {(proc.stderr or proc.stdout or '').strip()[:200]}")
-        except Exception as exc:  # Word 未安装 / 超时都降级到下一引擎
+            errors.append(f"word_com: {(stderr or stdout or '').strip()[:200]}")
+        except subprocess.TimeoutExpired:
+            if proc is not None:
+                _kill_process_tree_win32(proc.pid)
+            errors.append(f"word_com: 排版测页超时（>{timeout_sec}s，疑似 Office/WPS 激活弹窗阻塞，已安全强杀回收）")
+        except Exception as exc:
+            if proc is not None and proc.poll() is None:
+                _kill_process_tree_win32(proc.pid)
             errors.append(f"word_com: {exc}")
 
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
@@ -220,7 +240,8 @@ def measure_real_page_count(docx_path: Path, timeout_sec: int = 120) -> dict[str
             with tempfile.TemporaryDirectory() as tmp:
                 subprocess.run(
                     [soffice, "--headless", "--convert-to", "pdf", "--outdir", tmp, str(docx_path)],
-                    capture_output=True, timeout=timeout_sec,
+                    capture_output=True,
+                    timeout=timeout_sec,
                 )
                 pdfs = list(Path(tmp).glob("*.pdf"))
                 if pdfs:
@@ -238,18 +259,86 @@ def measure_real_page_count(docx_path: Path, timeout_sec: int = 120) -> dict[str
     return {"pages": None, "engine": "unavailable", "error": "; ".join(errors) or "无可用排版引擎"}
 
 
+def _audit_docx_blind_forensics(docx_path: Path, doc: Document) -> list[str]:
+    """
+    执行技术暗标（`blind_mode=True`）OOXML 底层数字取证与视觉纯黑白全要素审计：
+    1. 检查 `core_properties` 与 `docProps/app.xml` 是否残留作者、单位或 `python-docx` 生成器签名；
+    2. 检查文档内是否存在批注或修订痕迹（`w:ins` / `w:del` / `w:commentRangeStart`）；
+    3. 检查全部表格文字色彩、单元格底纹填充（`w:shd`）与特殊标记；
+    4. 逐张解包 `word/media/*` 内嵌图像，验证 100% 纯黑白/灰度像素（零彩色噪点）且无软件签名文本块。
+    """
+    forensic_issues: list[str] = []
+
+    cp = doc.core_properties
+    if (cp.author or "").strip() or (cp.last_modified_by or "").strip():
+        forensic_issues.append(
+            f"暗标文档属性残留作者/修改人标识（author='{cp.author}', last_modified_by='{cp.last_modified_by}'）"
+        )
+
+    # 核查表格内部文字颜色、底纹填充及暗标禁用词/特殊符号
+    for t_idx, tbl in enumerate(doc.tables, start=1):
+        for row in tbl.rows:
+            for cell in row.cells:
+                shd_nodes = cell._tc.findall(".//" + qn("w:shd"))
+                for shd in shd_nodes:
+                    fill_val = (shd.get(qn("w:fill")) or "").strip().upper()
+                    if fill_val and fill_val not in ("AUTO", "FFFFFF"):
+                        forensic_issues.append(f"暗标模式第 {t_idx} 张表格检测到彩色/灰底填充 (#{fill_val})，暗标表头须为无底纹白底")
+                        break
+                c_txt = cell.text.strip()
+                for b_pat, b_reason in BLIND_BID_FORBIDDEN_PATTERNS:
+                    if b_pat.search(c_txt):
+                        forensic_issues.append(f"暗标模式第 {t_idx} 张表格发现违规内容（{b_reason}）：{c_txt[:40]}")
+                        break
+                for cp_para in cell.paragraphs:
+                    for run in cp_para.runs:
+                        rgb = run.font.color.rgb if run.font and run.font.color else None
+                        if rgb is not None and str(rgb) != "000000":
+                            forensic_issues.append(f"暗标模式第 {t_idx} 张表格检测到非纯黑文字颜色 (#{rgb})")
+                            break
+
+    # 解包检查 OOXML app.xml、修订痕迹与 word/media/* 图像像素纯黑白性
+    try:
+        with zipfile.ZipFile(docx_path, "r") as zf:
+            names = set(zf.namelist())
+            if "docProps/app.xml" in names:
+                app_xml = zf.read("docProps/app.xml").decode("utf-8", errors="replace")
+                if "python-docx" in app_xml.lower():
+                    forensic_issues.append("暗标文件 `docProps/app.xml` 残留 `python-docx` 第三方工具特征码")
+            if "word/document.xml" in names:
+                doc_xml = zf.read("word/document.xml").decode("utf-8", errors="replace")
+                if "<w:ins " in doc_xml or "<w:del " in doc_xml or "<w:commentRangeStart" in doc_xml:
+                    forensic_issues.append("暗标文档内部残留修订痕迹或批注标记（w:ins / w:del / comment）")
+
+            for name in sorted(names):
+                if not name.startswith("word/media/"):
+                    continue
+                img_bytes = zf.read(name)
+                with Image.open(io.BytesIO(img_bytes)) as im:
+                    for meta_k in ("Software", "Author", "Comment", "Description", "Source"):
+                        if im.info.get(meta_k):
+                            forensic_issues.append(f"暗标内嵌图片 `{name}` 残留 `{meta_k}` 元数据标签")
+                    rgb_im = im.convert("RGB")
+                    thumb = rgb_im.resize((min(240, rgb_im.width), min(240, rgb_im.height)))
+                    px_iter = thumb.get_flattened_data() if hasattr(thumb, "get_flattened_data") else thumb.getdata()
+                    colored = sum(1 for r, g, b in px_iter if max(r, g, b) - min(r, g, b) > 6)
+                    if colored > 0:
+                        forensic_issues.append(f"暗标内嵌图片 `{name}` 检出彩色像素（非纯黑白/灰度图），触发暗标废标红线")
+    except Exception as exc:
+        forensic_issues.append(f"暗标底层 OOXML 结构核验异常: {exc}")
+
+    # 去重保持简洁可读
+    return list(dict.fromkeys(forensic_issues))
+
+
 def audit_docx_file(
     docx_path: Path,
     blind_mode: bool = False,
     max_pages: int | None = None,
 ) -> dict[str, Any]:
     """
-    打开编译后的 .docx 成品文件，核验原生章节、表格、分节版式以及暗标纯黑白合规性。
-
-    max_pages：招标文件规定的页数上限；传入时会调用真实排版引擎测页，超限记为阻断性问题，
-    驱动智能体回到草稿精简后重编译，而不是凭估算宣布达标。
+    打开编译后的 .docx 成品文件，核验原生章节、表格、分节版式以及暗标纯黑白与零元数据痕迹合规性。
     """
-    # 兼容智能体在 run_python 中直接传入字符串路径的调用方式（M5 实测踩坑）。
     docx_path = Path(docx_path)
     if not docx_path.is_file() or docx_path.stat().st_size == 0:
         return {
@@ -271,6 +360,10 @@ def audit_docx_file(
             if pattern.search(txt):
                 issues.append(f"成品段落发现{reason}：{txt[:60]}")
         if blind_mode:
+            for b_pat, b_reason in BLIND_BID_FORBIDDEN_PATTERNS:
+                if b_pat.search(txt):
+                    issues.append(f"暗标成品段落发现违规内容（{b_reason}）：{txt[:50]}")
+                    break
             for run in p.runs:
                 rgb = run.font.color.rgb if run.font and run.font.color else None
                 if rgb is not None and str(rgb) != "000000":
@@ -283,6 +376,7 @@ def audit_docx_file(
             if hdr_txt:
                 issues.append(f"暗标模式页眉不允许出现文字标识：{hdr_txt[:40]}")
                 break
+        issues.extend(_audit_docx_blind_forensics(docx_path, doc))
 
     empty_tables = 0
     for tbl in doc.tables:
@@ -300,7 +394,6 @@ def audit_docx_file(
     landscape_sections = sum(1 for s in doc.sections if s.page_width > s.page_height)
     estimated_pages = max(1, round((total_text_chars / 750.0) + len(doc.tables) * 0.4))
 
-    # 有页数红线时以真实排版为准；引擎不可用则退回估算并明确标注，避免静默放行。
     real_pages: dict[str, Any] | None = None
     if max_pages:
         real_pages = measure_real_page_count(docx_path)

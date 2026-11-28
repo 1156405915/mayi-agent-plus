@@ -62,9 +62,10 @@ class WorkspaceFS:
         if (
             norm.startswith(".workspace/parsed/")
             or norm.startswith(".workspace/.state/")
+            or norm.startswith(".workspace/bid_vault/")
             or norm == ".workspace/qingtian_certificate.json"
         ):
-            raise PermissionError("系统受控缓存与质检准入证文件由专用引擎维护，禁止手工覆盖")
+            raise PermissionError("系统受控缓存、历史标书指纹库与质检准入证文件由专用引擎维护，禁止手工覆盖")
         if self.allowed_write_file is not None and norm != self.allowed_write_file:
             raise PermissionError(f"当前子任务仅被授权写入 `{self.allowed_write_file}`，拒绝写入 `{norm}`")
 
