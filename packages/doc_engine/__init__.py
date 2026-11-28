@@ -1,6 +1,8 @@
 """纯确定性本地文档标准化解析、原生 Word 编译、青天类人评审门禁与六维防雷同查重引擎。"""
 
 from .parser import ingest_files, parse_single_file
+from .blueprint_reader import cross_verify_blueprint_against_boq, inspect_blueprint_page
+from .vector_canvas import GeometryLayoutCollisionError, VectorCanvas
 from .docx_builder import DEFAULT_STYLE_PRESET, compile_markdown_to_docx, sanitize_docx_metadata
 from .docx_auditor import audit_docx_file, audit_markdown_drafts
 from .qingtian_auditor import (
@@ -22,6 +24,8 @@ from .similarity_radar import (
 
 __all__ = [
     "DEFAULT_STYLE_PRESET",
+    "GeometryLayoutCollisionError",
+    "VectorCanvas",
     "archive_project_to_vault",
     "audit_docx_file",
     "audit_markdown_drafts",
@@ -30,9 +34,11 @@ __all__ = [
     "compute_drafts_sha256",
     "compute_release_bundle_sha256",
     "compute_image_dhash_64",
+    "cross_verify_blueprint_against_boq",
     "extract_project_identity",
     "import_historical_bids_to_vault",
     "ingest_files",
+    "inspect_blueprint_page",
     "parse_inspector_scorecard",
     "parse_single_file",
     "resolve_bid_vault_dir",

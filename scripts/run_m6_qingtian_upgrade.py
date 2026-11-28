@@ -91,7 +91,7 @@ def main() -> int:
                 print(f"[{elapsed:6.1f}s] [TOOL {st.upper()}] {tname} ({dur} ms)", flush=True)
         elif etype == "subagent_status":
             print(
-                f"[{elapsed:6.1f}s] [SUBAGENT] {evt.get('id')} ({evt.get('title')}) -> {evt.get('status')}",
+                f"[{elapsed:6.1f}s] [SUBAGENT] {evt.get('id')} ({evt.get('title')} | model={evt.get('model', '-')}) -> {evt.get('status')}",
                 flush=True,
             )
         elif etype == "log":
@@ -132,6 +132,10 @@ def main() -> int:
             "api_key": settings["apiKey"],
             "base_url": settings.get("base_url") or settings.get("baseUrl") or "https://api.deepseek.com",
             "model": settings.get("model") or "deepseek-flash",
+            "reasoning_model": settings.get("reasoningModel") or settings.get("reasoning_model") or "deepseek-reasoner",
+            "vision_base_url": settings.get("visionBaseUrl") or settings.get("vision_base_url") or "",
+            "vision_api_key": settings.get("visionApiKey") or settings.get("vision_api_key") or "",
+            "vision_model": settings.get("visionModel") or settings.get("vision_model") or "qwen3-vl-plus",
             "auto_approve_gates": True,
         },
     }

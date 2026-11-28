@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from typing import Any, Callable
 
+from packages.doc_engine.blueprint_reader import inspect_blueprint_page
 from packages.doc_engine.parser import ingest_files, is_ignored_temp_file, ocr_pdf_page_range
 from runtime.tools_fs import IGNORED_DIRS
 
@@ -20,11 +21,13 @@ class DocumentIngestTool:
         source_dir: Path,
         on_workspace_changed: Callable[[str], None] | None = None,
         on_progress_event: Callable[[str], None] | None = None,
+        vision_config: dict[str, Any] | None = None,
     ):
         self.workspace_dir = workspace_dir.resolve()
         self.source_dir = source_dir.resolve()
         self.on_workspace_changed = on_workspace_changed
         self.on_progress_event = on_progress_event
+        self.vision_config = dict(vision_config or {})
 
     def ingest_documents(
         self,
@@ -107,4 +110,71 @@ class DocumentIngestTool:
         )
         if self.on_workspace_changed:
             self.on_workspace_changed(res["parsed_markdown"])
+        return res
+
+    def _resolve_blueprint_target(self, doc_path: str) -> Path:
+        """解析待识读图纸或扫描件路径：支持相对源目录/工作区路径、授权根内绝对路径，或源目录内唯一文件名快捷匹配。"""
+        cleaned = doc_path.strip().replace("\\", "/")
+        cand = Path(cleaned)
+        if cand.is_absolute():
+            resolved = cand.resolve()
+            if resolved.is_file() and (
+                resolved.is_relative_to(self.source_dir) or resolved.is_relative_to(self.workspace_dir)
+            ):
+                return resolved
+            raise PermissionError(f"未授权访问的图纸或扫描件路径: {doc_path}")
+
+        for base in (self.source_dir, self.workspace_dir):
+            direct = (base / cleaned).resolve()
+            if direct.is_file() and direct.is_relative_to(base):
+                return direct
+
+        # 支持仅传文件名（如 "标准横断面图@A3.pdf"）在深层嵌套图纸目录中精准寻址
+        target_name = Path(cleaned).name.lower()
+        matches: list[Path] = []
+        for root_s, dirs, files in os.walk(self.source_dir):
+            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith(".workspace")]
+            for fn in files:
+                if fn.lower() == target_name:
+                    matches.append((Path(root_s) / fn).resolve())
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            rels = [m.relative_to(self.source_dir).as_posix() for m in matches[:5]]
+            raise ValueError(f"存在多个同名图纸 `{doc_path}`，请传入具体相对路径：{rels}")
+        raise FileNotFoundError(f"未找到目标图纸或扫描文档: {doc_path}")
+
+    def inspect_blueprint_vlm(
+        self,
+        doc_path: str,
+        page_number: int = 1,
+        focus_prompt: str = "",
+        crop_region: list[float] | None = None,
+        save_asset_as: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        调用多模态视觉大模型（默认 `qwen3-vl-plus`）高倍渲染精读 CAD 施工蓝图（如 `@A3.pdf` 横断面、路面结构、沟槽支护、交口竖向图）或盖红章扫描补疑页：
+        - 提取图签、空间结构层厚度与材料配比、引出线尺寸及扫描表格，原地更新 `.workspace/parsed/*/full.md`，并自动与 Excel 清单交叉核验防读数幻觉；
+        - 可选传入 `crop_region=[x0, y0, x1, y1]`（0.0~1.0 归一化坐标）局部放大节点大样，或传 `save_asset_as="assets/xxx.png"` 裁剪净化入标（暗标自动转纯黑白灰阶）；
+        - 若未填写视觉 API Key 或断网，自动无感回退本地 RapidOCR 离线兜底。
+        """
+        resolved = self._resolve_blueprint_target(doc_path)
+        if self.on_progress_event:
+            self.on_progress_event(f"正在高倍精读施工蓝图/扫描页：{resolved.name} (P{page_number})")
+
+        res = inspect_blueprint_page(
+            source_file=resolved,
+            workspace_dir=self.workspace_dir,
+            source_base=self.source_dir,
+            page_number=int(page_number),
+            focus_prompt=focus_prompt,
+            crop_region=crop_region,
+            save_asset_as=save_asset_as,
+            vision_config=self.vision_config,
+        )
+        if self.on_workspace_changed:
+            if res.get("saved_asset"):
+                self.on_workspace_changed(res["saved_asset"]["asset_path"])
+            elif res.get("updated_parsed_markdown"):
+                self.on_workspace_changed(res["updated_parsed_markdown"])
         return res

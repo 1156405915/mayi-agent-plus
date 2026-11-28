@@ -457,6 +457,187 @@ def render_process_flow(spec: dict[str, Any], out_path: Path, monochrome: bool =
     return {"type": "flow", "variant": v, "output": str(out_path), "width": width, "height": height, "step_count": len(steps)}
 
 
+def _draw_trade_hatch(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], pattern_idx: int) -> None:
+    """在暗标纯黑白模式下为不同工种堆叠柱绘制高辨识度几何纹样（斜线/反斜线/横纹/网格/竖纹），保持 100% R=G=B。"""
+    x0, y0, x1, y1 = box
+    if y1 - y0 < 6 or x1 - x0 < 6:
+        return
+    p = pattern_idx % 5
+    if p == 0:
+        step = 12
+        for hx in range(x0 - (y1 - y0), x1, step):
+            sx0 = max(x0, hx)
+            sy0 = y1 - (sx0 - hx)
+            ex1 = min(x1, hx + (y1 - y0))
+            ey1 = y1 - (ex1 - hx)
+            if sx0 < ex1 and y0 <= ey1 <= y1 and y0 <= sy0 <= y1:
+                draw.line((sx0, sy0, ex1, ey1), fill="#000000", width=1)
+    elif p == 1:
+        for hy in range(y0 + 6, y1, 10):
+            draw.line((x0, hy, x1, hy), fill="#000000", width=1)
+    elif p == 2:
+        for hx in range(x0 + 8, x1, 11):
+            draw.line((hx, y0, hx, y1), fill="#000000", width=1)
+    elif p == 3:
+        for hy in range(y0 + 7, y1, 12):
+            draw.line((x0, hy, x1, hy), fill="#000000", width=1)
+        for hx in range(x0 + 9, x1, 12):
+            draw.line((hx, y0, hx, y1), fill="#000000", width=1)
+    else:
+        for cy in range(y0 + 6, y1 - 2, 10):
+            for cx in range(x0 + 6, x1 - 2, 10):
+                draw.rectangle((cx, cy, cx + 2, cy + 2), fill="#000000")
+
+
+def render_labor_curve(spec: dict[str, Any], out_path: Path, monochrome: bool = False, variant: int = 0) -> dict[str, Any]:
+    """
+    绘制劳动力动态投入柱状-折线包络图与均衡系数 K 分析图（Labor Curve）。
+    输入 spec 字段：
+    - `title`: 纯图名（不加“图 X-Y”前缀）；
+    - `periods`: `[{label: "路基排水期\\n(D21-D95)", trades: {"道路工": 24, "管道工": 28, ...}}]`（亦支持直接传 `total: 65`）。
+    自动计算峰值人数 N_max、平均人数 N_avg 与劳动力均衡系数 K = N_max / N_avg，直接支撑资源均衡性得分点。
+    """
+    pal = _palette(monochrome)
+    title = _sanitize_chart_text(spec.get("title") or "施工期劳动力动态投入柱状与峰值包络图", monochrome)
+    periods = list(spec.get("periods") or [])
+    if not periods:
+        raise ValueError("劳动力动态图 `periods` 阶段列表不能为空")
+
+    trade_names: list[str] = []
+    for p in periods:
+        trades = p.get("trades")
+        if isinstance(trades, dict):
+            for k in trades:
+                ck = _sanitize_chart_text(k, monochrome)
+                if ck and ck not in trade_names:
+                    trade_names.append(ck)
+    if not trade_names:
+        trade_names = ["综合施工作业人员"]
+
+    period_totals: list[int] = []
+    normalized_periods: list[tuple[str, dict[str, int], int]] = []
+    for idx, p in enumerate(periods):
+        lbl = _sanitize_chart_text(p.get("label") or f"阶段{idx + 1}", monochrome)
+        raw_trades = p.get("trades")
+        if isinstance(raw_trades, dict) and raw_trades:
+            t_map = {_sanitize_chart_text(k, monochrome): max(0, int(v or 0)) for k, v in raw_trades.items()}
+            tot = sum(t_map.values())
+        else:
+            tot = max(0, int(p.get("total") or 0))
+            t_map = {trade_names[0]: tot}
+        period_totals.append(tot)
+        normalized_periods.append((lbl, t_map, tot))
+
+    peak_n = max(period_totals) if period_totals else 1
+    avg_n = round(sum(period_totals) / max(1, len(period_totals)), 1)
+    k_factor = round(peak_n / max(1.0, avg_n), 2)
+    y_max = max(10, int(math.ceil(peak_n * 1.22 / 10.0) * 10))
+
+    v = int(variant) % 3
+    width = max(1720, 380 + len(normalized_periods) * 210)
+    height = 880 if v != 2 else 920
+
+    img = Image.new("RGB", (width, height), pal["bg"])
+    draw = ImageDraw.Draw(img)
+    f_title = _load_font(32, bold=True)
+    f_axis = _load_font(20, bold=True)
+    f_lbl = _load_font(18, bold=False)
+    f_small = _load_font(17, bold=False)
+
+    _draw_centered_text(draw, (0, 18, width, 74), title, f_title, pal["fg"])
+
+    plot_x0, plot_y0 = 130, 110
+    plot_x1, plot_y1 = width - 80, height - 185
+    plot_w = plot_x1 - plot_x0
+    plot_h = plot_y1 - plot_y0
+
+    # Y 轴网格与人数刻度
+    for step_i in range(6):
+        val = round(y_max * step_i / 5)
+        gy = plot_y1 - round((val / y_max) * plot_h)
+        draw.line((plot_x0, gy, plot_x1, gy), fill=pal["grid"], width=1)
+        draw.text((plot_x0 - 58, gy - 11), f"{val}人", font=f_small, fill=pal["fg"])
+
+    draw.line((plot_x0, plot_y0, plot_x0, plot_y1), fill=pal["border"], width=3)
+    draw.line((plot_x0, plot_y1, plot_x1, plot_y1), fill=pal["border"], width=3)
+    draw.text((plot_x0 - 80, plot_y0 - 34), "投入人数(人)", font=f_axis, fill=pal["fg"])
+
+    color_series = ("#2563EB", "#0D9488", "#D97706", "#7C3AED", "#DC2626", "#475569")
+    slot_w = plot_w / len(normalized_periods)
+    bar_w = min(116 if v == 0 else 102, int(slot_w * 0.56))
+    envelope_pts: list[tuple[int, int]] = []
+
+    for i, (lbl, t_map, tot) in enumerate(normalized_periods):
+        cx = int(round(plot_x0 + slot_w * (i + 0.5)))
+        bx0 = cx - bar_w // 2
+        bx1 = cx + bar_w // 2
+        curr_bottom = plot_y1
+
+        for t_idx, t_name in enumerate(trade_names):
+            cnt = t_map.get(t_name, 0)
+            if cnt <= 0:
+                continue
+            seg_h = max(4, round((cnt / y_max) * plot_h))
+            seg_top = max(plot_y0, curr_bottom - seg_h)
+            if monochrome:
+                draw.rectangle((bx0, seg_top, bx1, curr_bottom), fill="#FFFFFF", outline="#000000", width=2)
+                _draw_trade_hatch(draw, (bx0, seg_top, bx1, curr_bottom), t_idx)
+            else:
+                c_hex = color_series[t_idx % len(color_series)]
+                draw.rectangle((bx0, seg_top, bx1, curr_bottom), fill=c_hex, outline="#FFFFFF", width=1)
+            curr_bottom = seg_top
+
+        draw.rectangle((bx0, curr_bottom, bx1, plot_y1), fill=None, outline=pal["border"], width=2)
+        envelope_pts.append((cx, curr_bottom))
+        # 柱顶总人数标签
+        _draw_centered_text(draw, (bx0 - 20, curr_bottom - 34, bx1 + 20, curr_bottom - 4), f"{tot}人", f_axis, pal["fg"])
+        # X 轴阶段与节点工期标签
+        _draw_centered_text(draw, (cx - int(slot_w * 0.46), plot_y1 + 10, cx + int(slot_w * 0.46), plot_y1 + 68), lbl, f_lbl, pal["fg"])
+
+    # 绘制均值基准虚线（N_avg）
+    avg_y = plot_y1 - round((avg_n / y_max) * plot_h)
+    dash_c = "#000000" if monochrome else "#DC2626"
+    for dx in range(plot_x0, plot_x1 - 12, 22):
+        draw.line((dx, avg_y, min(plot_x1, dx + 13), avg_y), fill=dash_c, width=2)
+    draw.rectangle((plot_x1 - 230, avg_y - 30, plot_x1 - 6, avg_y - 4), fill="#FFFFFF", outline=dash_c, width=1)
+    draw.text((plot_x1 - 222, avg_y - 28), f"均值基准 N_avg={avg_n}人", font=f_small, fill=dash_c)
+
+    # 绘制动态峰值包络折线与节点圆点
+    env_c = "#000000" if monochrome else "#0F172A"
+    if len(envelope_pts) >= 2:
+        draw.line(envelope_pts, fill=env_c, width=3)
+    for px, py in envelope_pts:
+        draw.ellipse((px - 6, py - 6, px + 6, py + 6), fill="#FFFFFF", outline=env_c, width=3)
+
+    # 底部工种图例与劳动力均衡系数 K 指标栏
+    leg_y = height - 86
+    cur_x = plot_x0
+    for t_idx, t_name in enumerate(trade_names[:6]):
+        lbox = (cur_x, leg_y, cur_x + 36, leg_y + 22)
+        if monochrome:
+            draw.rectangle(lbox, fill="#FFFFFF", outline="#000000", width=2)
+            _draw_trade_hatch(draw, lbox, t_idx)
+        else:
+            draw.rectangle(lbox, fill=color_series[t_idx % len(color_series)], outline=pal["border"], width=1)
+        draw.text((cur_x + 44, leg_y - 1), t_name[:10], font=f_small, fill=pal["fg"])
+        cur_x += 44 + len(t_name[:10]) * 20 + 24
+
+    summary_txt = f"高峰投入 N_max = {peak_n} 人  |  平均投入 N_avg = {avg_n} 人  |  劳动力均衡系数 K = {k_factor}"
+    draw.text((plot_x0, leg_y + 36), summary_txt, font=f_axis, fill=pal["fg"])
+
+    _save_clean_png(img, out_path)
+    return {
+        "type": "labor_curve",
+        "variant": v,
+        "output": str(out_path),
+        "width": width,
+        "height": height,
+        "peak_labor": peak_n,
+        "average_labor": avg_n,
+        "balance_coefficient_k": k_factor,
+    }
+
+
 def main() -> int:
     """解析 JSON 图表规格文件并在工作区生成高分辨率无元数据 PNG 配图。"""
     ap = argparse.ArgumentParser(description="Render high-DPI engineering/business charts to PNG")
@@ -495,8 +676,10 @@ def main() -> int:
             info = render_org_tree(item, out_path, monochrome=mono, variant=item_variant)
         elif kind == "flow":
             info = render_process_flow(item, out_path, monochrome=mono, variant=item_variant)
+        elif kind == "labor_curve":
+            info = render_labor_curve(item, out_path, monochrome=mono, variant=item_variant)
         else:
-            raise ValueError(f"不支持的图表类型: {kind}（可选: gantt | org_tree | flow）")
+            raise ValueError(f"不支持的图表类型: {kind}（可选: gantt | org_tree | flow | labor_curve）")
         generated.append({**info, "relative_path": rel_out})
 
     print(json.dumps({"status": "succeeded", "generated_count": len(generated), "charts": generated}, ensure_ascii=False, indent=2))

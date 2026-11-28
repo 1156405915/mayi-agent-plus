@@ -80,7 +80,18 @@ describe('Mayi Agent Plus 宿主核心单元测试', () => {
     }
 
     const store = new LocalAppStore(resRoot)
-    const saved = store.saveSettings({ updateUrl: 'https://updates.example.com/mayi-plus/' })
+    const defaults = store.getSettings()
+    expect(defaults.reasoningModel).toBe('deepseek-reasoner')
+    expect(defaults.visionModel).toBe('qwen3-vl-plus')
+
+    const saved = store.saveSettings({
+      reasoningModel: 'deepseek-reasoner',
+      visionModel: 'qwen3-vl-plus',
+      visionApiKey: 'sk-vision-demo',
+      updateUrl: 'https://updates.example.com/mayi-plus/'
+    })
     expect(saved.updateUrl).toBe('https://updates.example.com/mayi-plus/')
+    expect(saved.visionModel).toBe('qwen3-vl-plus')
+    expect(saved.visionApiKey).toBe('sk-vision-demo')
   })
 })

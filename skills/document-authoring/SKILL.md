@@ -7,7 +7,7 @@ description: 面向多源参考资料目录，按“离线解析与三级导航 
 
 当用户提供资料文件夹或参考附件，要求编写施工组织设计、投标技术方案、项目实施方案或标准报告并交付正式 Word 文档时，严格遵循以下五步认知闭环执行，并使用 `update_cognitive_steps` 实时更新右栏进度。
 
-> **专业高标准铁律**：生成的技术标严禁写成普通大模型堆砌套话的“散文墙”！`load_skill_detail` 返回的 `references["qingtian-rubric.md"]` 已完整给出《合肥“青天大模型”评标质检与总工级撰稿标准》，撰稿与质检环节必须严格遵照执行。
+> **专业高标准铁律**：生成的技术标严禁写成普通大模型堆砌套话的“散文墙”！`load_skill_detail` 返回的 `references["qingtian-rubric.md"]` 与 `references["domain-checklists.md"]` 已完整给出《合肥“青天大模型”评标质检标准》与《市政/房建/改造现行有效规范、产能算式与双轨矢量制图手册》，撰稿、画图与质检环节必须严格遵照执行。
 
 ---
 
@@ -17,7 +17,7 @@ description: 面向多源参考资料目录，按“离线解析与三级导航 
 2. **遵循三级高速导航法查阅资料**（严禁对二进制文件调 `read_lines`）：
    - **一级看全貌**：读 `.workspace/parsed/INDEX.md` 识别核心文件（招标正文、补疑/变更公告、工程量清单、最高限价、地勘与设计说明）及对应的 `toc.md`；
    - **二级定页码**：读长文档的 `toc.md` 或用 `search_text(scope="parsed")` 定位关键词页码；
-   - **三级精翻页**：用 `read_parsed_pages(doc_path, start_page, end_page)` 直读目标物理页；若关键扫描页标记“按需待识”，调用 `ocr_pdf_pages` 精准补识；若需对多专业 Excel 工程量清单全表精确提取汇总，调用 `run_python` 读取原表计算。
+   - **三级精翻页与蓝图精读**：原生电子页用 `read_parsed_pages(doc_path, start_page, end_page)` 直读；遇到 `@A3.pdf` 关键施工蓝图（如标准横断面图、路面结构图、管基与支护大样、交口竖向图）或盖红章扫描补疑文件时，优先调用 `inspect_blueprint_vlm`（`qwen3-vl-plus` 高倍识图提取各结构层厚度与尺寸引线，并核查返回的 `boq_cross_check` 清单交叉印证提示）；若需对多专业 Excel 工程量清单全表精确提取汇总，调用 `run_python` 读取原表计算。
 
 ---
 
@@ -45,8 +45,9 @@ description: 面向多源参考资料目录，按“离线解析与三级导航 
 
 ## 第四步：高清制图与总工级反套话撰稿 (`execute`)
 
-1. **先生成高清专业配图**（存于 `assets/*.png`）：
-   - 优先使用 `render_charts.py`（传入 `.workspace/charts_spec.json`，暗标必加 `"--blind"`）或编写高分辨率制图脚本；
+1. **按纯本地矢量双轨制生成高清专业配图**（存于 `assets/*.png`，**严禁调用任何文生图扩散模型**）：
+   - **轨道一（标准管理图走 `render_charts.py`）**：传入 `.workspace/charts_spec.json`（暗标必加 `"--blind"`），支持 `gantt`（总进度横道图）、`labor_curve`（劳动力动态投入堆叠柱状-峰值包络图与均衡系数 `K`）、`org_tree`（组织/质安树图）、`flow`（工艺控制流程图）；
+   - **轨道二（定制工程构造图走 `VectorCanvas`）**：用 `run_python` 调用 `from packages.doc_engine.vector_canvas import VectorCanvas`（暗标传 `blind_mode=True`）针对本项目真实尺寸绘制道路结构层横断面、沟槽/深基坑支护与邻近管线断面图、路口导改平面图，调用 `cv.save("assets/xxx.png", strict=True)` 自动通过几何压字/越界自检（若报 `GeometryLayoutCollisionError`，按提示微调坐标重跑）；
    - **制图防重号规范**：图片内部标题仅写纯图名（如 `"排水管道施工工艺流程图"`），**切勿在图片内部写死 `"图 3-1"` 等章节序号**。
 2. **分批并发撰写总工级章节草稿**（`run_subagents(role="author")`，每批 3~6 章）：
    - 在每个 `author` 子任务的 `prompt` 中明确要求严格执行以下**反套话高标准规范**：

@@ -9,14 +9,19 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from agentscope.formatter import OpenAIChatFormatter
 from agentscope.memory import InMemoryMemory
 from agentscope.message import Msg
 from agentscope.tool import ToolResponse, Toolkit
 
-from runtime.model_factory import BoundedReActAgent, IterationBudgetExceededError
+from runtime.model_factory import (
+    BoundedReActAgent,
+    IterationBudgetExceededError,
+    create_formatter_for_model,
+)
 from runtime.session_state import compact_memory_if_needed, spill_large_tool_output
 from runtime.tools_fs import WorkspaceFS
+
+REASONING_SUBAGENT_ROLES = {"inspector", "reviewer"}
 
 ROLE_PROMPTS = {
     "researcher": (
@@ -114,7 +119,11 @@ def _build_shared_briefing(workspace_dir: Path, role: str) -> str:
 
 
 class SubAgentPoolTool:
-    """管理并发子代理的物理文件隔离挂载、共享底座自动注入、完整报告留档与并发限流。"""
+    """
+    管理并发子代理的物理文件隔离挂载、共享底座自动注入、按角色高低模型路由与并发限流：
+    - `researcher` / `author` 默认挂载高速并发模型（`model_builder`）；
+    - `inspector` / `reviewer` 自动切换挂载深度推理模型（`reasoning_model_builder`，如 `deepseek-reasoner`）执行慢思考逐表挑刺。
+    """
 
     def __init__(
         self,
@@ -123,12 +132,22 @@ class SubAgentPoolTool:
         model_builder: Callable[[], Any],
         on_workspace_changed: Callable[[str], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        reasoning_model_builder: Callable[[], Any] | None = None,
+        vision_config: dict[str, Any] | None = None,
     ):
         self.workspace_dir = workspace_dir.resolve()
         self.source_dir = source_dir.resolve()
         self.model_builder = model_builder
+        self.reasoning_model_builder = reasoning_model_builder
+        self.vision_config = dict(vision_config or {})
         self.on_workspace_changed = on_workspace_changed
         self.on_event = on_event
+
+    def _select_model_for_role(self, role: str) -> Any:
+        """根据子代理角色职责选择快写模型或慢思考严审推理模型。"""
+        if role in REASONING_SUBAGENT_ROLES and self.reasoning_model_builder is not None:
+            return self.reasoning_model_builder()
+        return self.model_builder()
 
     async def _run_one(self, spec: dict[str, Any], sem: asyncio.Semaphore) -> dict[str, Any]:
         """在信号量限流下运行单个独立记忆子代理，并将子代理完整原始答复归档至 `.workspace/subagents/`。"""
@@ -145,8 +164,17 @@ class SubAgentPoolTool:
             return {"id": task_id, "title": title, "status": "failed", "error": "子任务 prompt 不能为空"}
 
         async with sem:
+            chosen_model = self._select_model_for_role(role)
+            chosen_model_name = str(getattr(chosen_model, "model_name", "") or "unknown")
             if self.on_event:
-                self.on_event({"type": "subagent_status", "id": task_id, "title": title, "status": "running"})
+                self.on_event({
+                    "type": "subagent_status",
+                    "id": task_id,
+                    "title": title,
+                    "role": role,
+                    "model": chosen_model_name,
+                    "status": "running",
+                })
 
             scoped_fs = WorkspaceFS(
                 workspace_dir=self.workspace_dir,
@@ -163,9 +191,13 @@ class SubAgentPoolTool:
                 from runtime.tools_ingest import DocumentIngestTool
 
                 scoped_ingest = DocumentIngestTool(
-                    self.workspace_dir, self.source_dir, on_workspace_changed=self.on_workspace_changed
+                    self.workspace_dir,
+                    self.source_dir,
+                    on_workspace_changed=self.on_workspace_changed,
+                    vision_config=self.vision_config,
                 )
                 tk.register_tool_function(_wrap_sub_tool(self.workspace_dir, scoped_ingest.ocr_pdf_pages))
+                tk.register_tool_function(_wrap_sub_tool(self.workspace_dir, scoped_ingest.inspect_blueprint_vlm))
 
             if output_file is not None:
                 tk.register_tool_function(_wrap_sub_tool(self.workspace_dir, scoped_fs.write_workspace_file))
@@ -183,8 +215,8 @@ class SubAgentPoolTool:
             sub_agent = BoundedReActAgent(
                 name=f"SubAgent_{task_id}",
                 sys_prompt=sys_prompt,
-                model=self.model_builder(),
-                formatter=OpenAIChatFormatter(),
+                model=chosen_model,
+                formatter=create_formatter_for_model(chosen_model_name),
                 memory=InMemoryMemory(),
                 toolkit=tk,
                 max_iters=max_iters,
@@ -226,7 +258,7 @@ class SubAgentPoolTool:
             safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in task_id)[:40]
             report_rel = f".workspace/subagents/{safe_id}.md"
             (self.workspace_dir / report_rel).write_text(
-                f"# 子任务报告：{title} (`{status}`)\n\n{full_reply_text}\n",
+                f"# 子任务报告：{title} (`{status}` | role=`{role}` | model=`{chosen_model_name}`)\n\n{full_reply_text}\n",
                 encoding="utf-8",
             )
 
@@ -240,12 +272,20 @@ class SubAgentPoolTool:
                     status = "partial"
 
             if self.on_event:
-                self.on_event({"type": "subagent_status", "id": task_id, "title": title, "status": status})
+                self.on_event({
+                    "type": "subagent_status",
+                    "id": task_id,
+                    "title": title,
+                    "role": role,
+                    "model": chosen_model_name,
+                    "status": status,
+                })
 
             return {
                 "id": task_id,
                 "title": title,
                 "role": role,
+                "model": chosen_model_name,
                 "status": status,
                 "output_file": file_info,
                 "report_file": report_rel,

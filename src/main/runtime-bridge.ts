@@ -129,6 +129,10 @@ export class PythonRuntimeBridge {
         api_key: settings.apiKey,
         base_url: settings.baseUrl,
         model: settings.model,
+        reasoning_model: settings.reasoningModel || '',
+        vision_base_url: settings.visionBaseUrl || '',
+        vision_api_key: settings.visionApiKey || '',
+        vision_model: settings.visionModel || 'qwen3-vl-plus',
         auto_approve_gates: settings.autoApproveGates
       }
     }

@@ -1,21 +1,6 @@
 # 待办事项清单（TODO）
 
-> 详细架构设计与未完成项技术实现细则见：[docs/roadmap-todo.md](docs/roadmap-todo.md)
-
-## P0：拉开行业代差的专业杀手锏（优先推进 · 聚焦施组高标准与高评标分）
-
-- [ ] **P0-1 多模型分工路由（`deepseek-reasoner` 严审 + `flash` 快写 + `Qwen2.5-VL` 识图）**
-  - `AppSettings` 与设置弹窗新增深度推理模型槽位（`reasoningModel`，推荐 `deepseek-reasoner`）及独立视觉模型配置组（`visionBaseUrl` / `visionApiKey` / `visionModel`，推荐 `qwen2.5-vl-72b-instruct`）
-  - `runtime/model_factory.py` 新增 `ReasoningAwareOpenAIFormatter`，在同轮 `tool_calls` 消息中回传 `reasoning_content`，支持 `inspector` 质检官启用慢思考逐表挑刺，并发撰稿继续走 `deepseek-flash`
-- [ ] **P0-2 识图端：接入多模态视觉大模型（如 `Qwen2.5-VL`），专门攻克扫描件与 CAD 施工蓝图**
-  - 原生电子版 PDF/Word/Excel（80%）保持本地引擎秒级零成本直读；盖章扫描页与 `@A3.pdf` 施工蓝图（横断面、路面结构、交口竖向、总平图）路由给 VLM 视觉模型深度解析引线、结构层与空间尺寸（并与 Excel 工程量清单自动交叉核验防幻觉，本地 RapidOCR 仅作断网保底）
-  - 新增内核工具 `inspect_blueprint_vlm`，支持高倍渲染识图与关键节点大样裁剪存入 `assets/` 入标
-- [ ] **P0-3 画图端：纯本地精准矢量制图双轨制扩展（禁用文生图大模型，杜绝乱码汉字与暗标废标）**
-  - **轨道一（固定标准图参数引擎扩展）**：在 `render_charts.py` 现有横道图/组织树/工艺流基础上，新增 `labor_curve`（劳动力动态投入柱状-折线包络图与均衡系数 `K`）
-  - **轨道二（定制构造图由代码大模型动态编写矢量绘图代码）**：新增 `packages/doc_engine/vector_canvas.py` 本地矢量绘图组件库（封装原生宋体/黑体、明标与 `--blind` 纯黑白无特殊符号暗标锁死调色板、尺寸引线、剖面纹样及文字越界/压字几何碰撞自检），针对具体工程动态绘制深基坑支护断面、道路多层结构横断面与路口导改总平面图
-  - 新增 `skills/document-authoring/references/domain-checklists.md`（市政 / 房建 / 改造现行有效规范与产能验算模板）
-
----
+> **P0 核心高分与防废标技术护城河已全部落地闭环！** 剩余体验打磨与商业分发储备见：[docs/roadmap-todo.md](docs/roadmap-todo.md)
 
 ## P1 / P2：次优先级体验打磨与商业分发储备（按需推进）
 

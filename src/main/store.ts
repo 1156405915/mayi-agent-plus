@@ -15,6 +15,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   apiKey: process.env.MAYI_API_KEY || process.env.MAYI_AGENTSCOPE_API_KEY || '',
   baseUrl: process.env.MAYI_BASE_URL || 'https://api.deepseek.com',
   model: process.env.MAYI_MODEL || 'deepseek-chat',
+  reasoningModel: process.env.MAYI_REASONING_MODEL || 'deepseek-reasoner',
+  visionBaseUrl: process.env.MAYI_VISION_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  visionApiKey: process.env.MAYI_VISION_API_KEY || '',
+  visionModel: process.env.MAYI_VISION_MODEL || 'qwen3-vl-plus',
   autoApproveGates: false,
   updateUrl: process.env.MAYI_UPDATE_URL || ''
 }

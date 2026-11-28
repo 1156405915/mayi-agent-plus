@@ -24,6 +24,10 @@ const settings = ref<AppSettings>({
   apiKey: '',
   baseUrl: 'https://api.deepseek.com',
   model: 'deepseek-chat',
+  reasoningModel: 'deepseek-reasoner',
+  visionBaseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  visionApiKey: '',
+  visionModel: 'qwen3-vl-plus',
   autoApproveGates: false
 })
 const showSettings = ref(false)

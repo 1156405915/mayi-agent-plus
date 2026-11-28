@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
-from agentscope.formatter import OpenAIChatFormatter
 from agentscope.memory import InMemoryMemory
 from agentscope.message import Msg
 from agentscope.tool import ToolResponse, Toolkit
@@ -21,6 +20,8 @@ from runtime.model_factory import (
     IterationBudgetExceededError,
     ModelOutputTruncatedError,
     create_chat_model,
+    create_formatter_for_model,
+    resolve_model_routing,
 )
 from runtime.session_state import (
     SessionStateManager,
@@ -51,7 +52,7 @@ CORE_SYSTEM_PROMPT = """你是 Mayi Agent Plus，一个面向任意复杂任务�
 
 1. **看全貌**：先读 `.workspace/parsed/INDEX.md` 掌握全部核心文档、页数规模及哪些长文档附带 `toc.md`；
 2. **定页码**：对百页长文档先读其 `toc.md`（章节页码导航）或用 `search_text(scope="parsed")` 定位关键词所在页；
-3. **精翻页**：直接调用 `read_parsed_pages(doc_path, start_page, end_page)` 按物理页码区间毫秒级精读目标页；若遇到标记“按需待识”的关键扫描页，调用 `ocr_pdf_pages` 精准补识。
+3. **精翻页与蓝图精读**：原生电子页直接调用 `read_parsed_pages(doc_path, start_page, end_page)` 毫秒级直读；对 `@A3.pdf` CAD 施工蓝图（标准横断面、路面/管基结构、交口竖向、支护剖面）或盖红章扫描补疑件，优先调用 `inspect_blueprint_vlm`（`qwen3-vl-plus` 多模态视觉精读并自动与清单核对）；普通长扫描文档可调 `ocr_pdf_pages` 批量补识。
 
 ## 三、真实性与技能加载准则
 
@@ -182,21 +183,25 @@ async def run_orchestrator_turn(
     wait_gate_response: Callable[[str], dict[str, Any]],
     auto_approve: bool = False,
     model_override: Any = None,
+    reasoning_model_override: Any = None,
 ) -> dict[str, Any]:
-    """执行单轮完整的主控智能体推理，支持跨轮次检查点恢复、悬空工具自愈、上下文无损压缩与实时工作区同步。"""
+    """执行单轮完整的主控智能体推理，支持多模型角色分工路由、跨轮次检查点恢复、悬空工具自愈与上下文无损压缩。"""
     workspace_dir = Path(request["workspace"]).resolve()
     source_dir = Path(request.get("source_directory") or workspace_dir).resolve()
     workspace_dir.mkdir(parents=True, exist_ok=True)
     skills_root = (project_root / "skills").resolve()
 
     config = request.get("config") or {}
-    api_key = str(config.get("api_key") or "").strip()
-    base_url = str(config.get("base_url") or "https://api.deepseek.com").strip()
-    model_name = str(config.get("model") or "deepseek-chat").strip()
+    routing = resolve_model_routing(config)
+    api_key = routing["api_key"]
+    base_url = routing["base_url"]
+    model_name = routing["fast_model"]
+    reasoning_model_name = routing["reasoning_model"]
+    vision_cfg = routing["vision"]
     max_output_tokens = config.get("max_output_tokens")
 
     if model_override is None and not api_key:
-        raise ValueError("未配置模型 API Key，请先在左下角“模型设置”中填写有效的 API Key。")
+        raise ValueError("未配置模型 API Key，请先在左下角“设置”中填写有效的 API Key。")
 
     state_mgr = SessionStateManager(workspace_dir)
     saved_checkpoint = state_mgr.load(str(source_dir))
@@ -223,6 +228,7 @@ async def run_orchestrator_turn(
         source_dir,
         on_workspace_changed=notify_ws_change,
         on_progress_event=lambda label: emit({"type": "activity", "label": label}),
+        vision_config=vision_cfg,
     )
     exec_tool = PythonExecTool(project_root, workspace_dir, source_dir, skills_root, on_workspace_changed=notify_ws_change)
     human_tool = HumanInteractionTool(
@@ -231,6 +237,21 @@ async def run_orchestrator_turn(
         wait_gate_response=wait_gate_response,
         auto_approve=auto_approve or bool(config.get("auto_approve_gates", False)),
     )
+
+    emit({
+        "type": "log",
+        "event": "model.routing",
+        "metadata": {
+            "fast_model": getattr(model_override, "model_name", model_name) if model_override else model_name,
+            "reasoning_model": (
+                getattr(reasoning_model_override, "model_name", reasoning_model_name)
+                if reasoning_model_override
+                else reasoning_model_name
+            ),
+            "vision_model": vision_cfg["model"],
+            "vision_enabled": vision_cfg["enabled"],
+        },
+    })
 
     http_client = httpx.AsyncClient(follow_redirects=True) if model_override is None else None
     try:
@@ -259,10 +280,26 @@ async def run_orchestrator_turn(
                 http_client=http_client,
             )
 
+        def build_reasoning_sub_model():
+            if reasoning_model_override is not None:
+                return reasoning_model_override
+            if model_override is not None:
+                return model_override
+            return create_chat_model(
+                api_key=api_key,
+                base_url=base_url,
+                model_name=reasoning_model_name,
+                max_output_tokens=max_output_tokens,
+                http_client=http_client,
+                on_log=lambda evt, meta: emit({"type": "log", "event": evt, "metadata": meta}),
+            )
+
         subagent_tool = SubAgentPoolTool(
             workspace_dir=workspace_dir,
             source_dir=source_dir,
             model_builder=build_sub_model,
+            reasoning_model_builder=build_reasoning_sub_model,
+            vision_config=vision_cfg,
             on_workspace_changed=notify_ws_change,
             on_event=emit,
         )
@@ -285,6 +322,7 @@ async def run_orchestrator_turn(
             fs_tools.edit_workspace_file,
             ingest_tool.ingest_documents,
             ingest_tool.ocr_pdf_pages,
+            ingest_tool.inspect_blueprint_vlm,
             exec_tool.run_python,
             subagent_tool.run_subagents,
             human_tool.update_cognitive_steps,
@@ -316,11 +354,12 @@ async def run_orchestrator_turn(
                     + (f"\n\n{refs_text}" if refs_text else "")
                 )
 
+        main_model_label = str(getattr(main_model, "model_name", model_name) or model_name)
         agent = BoundedReActAgent(
             name="MayiOrchestrator",
             sys_prompt=sys_prompt,
             model=main_model,
-            formatter=OpenAIChatFormatter(),
+            formatter=create_formatter_for_model(main_model_label),
             memory=InMemoryMemory(),
             toolkit=toolkit,
             max_iters=80,

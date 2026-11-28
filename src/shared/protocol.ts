@@ -10,6 +10,17 @@ export interface AppSettings {
   apiKey: string
   baseUrl: string
   model: string
+  /**
+   * 深度推理与严苛质检模型（如 deepseek-reasoner）；
+   * 复用主 baseUrl 与 apiKey，专供 inspector / reviewer 子代理慢思考挑刺，留空时自动回退使用 model。
+   */
+  reasoningModel?: string
+  /**
+   * 独立多模态视觉识图模型配置组（专攻扫描件与 @A3.pdf 施工蓝图，推荐阿里云百炼 qwen3-vl-plus）。
+   */
+  visionBaseUrl?: string
+  visionApiKey?: string
+  visionModel?: string
   autoApproveGates: boolean
   /**
    * 可选的自有服务器热更新源地址（如 https://updates.your-domain.com/mayi-plus/）；
