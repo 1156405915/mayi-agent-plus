@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -113,6 +113,25 @@ async function ensureUv() {
 }
 
 /**
+ * 清理 Windows 11 智能应用控制（Smart App Control）易拦截的 SQLAlchemy 可选无签名 Cython `.pyd` 扩展，
+ * 使 SQLAlchemy 自动使用同目录内置的纯 Python `_*_cy.py` 模块，避免策略拦截导致进程崩溃。
+ */
+function stripOptionalUnsignedSqlalchemyPyds(sitePackagesDir) {
+  if (process.platform !== 'win32') return
+  const saDir = join(sitePackagesDir, 'sqlalchemy')
+  if (!existsSync(saDir)) return
+  for (const sub of ['engine', 'sql', 'util', 'cyextension']) {
+    const dir = join(saDir, sub)
+    if (!existsSync(dir)) continue
+    for (const name of readdirSync(dir)) {
+      if (name.endsWith('.pyd')) {
+        rmSync(join(dir, name), { force: true })
+      }
+    }
+  }
+}
+
+/**
  * 准备项目私有虚拟环境并同步 AgentScope 与离线文档引擎依赖。
  */
 async function main() {
@@ -139,6 +158,10 @@ async function main() {
     run(uvExecutable, ['pip', 'install', '--offline', '--python', venvPython, '--requirement', requirementsPath])
   } catch {
     run(uvExecutable, ['pip', 'install', '--python', venvPython, '--requirement', requirementsPath])
+  }
+
+  if (process.platform === 'win32') {
+    stripOptionalUnsignedSqlalchemyPyds(join(venvDirectory, 'Lib', 'site-packages'))
   }
 
   mkdirSync(venvDirectory, { recursive: true })

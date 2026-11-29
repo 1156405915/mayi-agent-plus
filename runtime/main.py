@@ -12,14 +12,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from runtime.orchestrator import run_orchestrator_turn
+from runtime.site_compat import ensure_utf8_stdio, install_pure_python_pyd_fallback
+
+ensure_utf8_stdio()
+install_pure_python_pyd_fallback()
 
 
 def main() -> int:
     """初始化标准流编码、读取单轮会话请求并运行主控协程。"""
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8")
+    ensure_utf8_stdio()
 
     parser = argparse.ArgumentParser(description="Mayi Agent Plus Python Runtime")
     parser.add_argument("--ipc", action="store_true", help="启用与 Electron 主进程的 NDJSON 双向流模式")
@@ -70,6 +71,8 @@ def main() -> int:
             if not first_line.strip():
                 raise ValueError("未收到有效的 JSON 请求负载")
             request = json.loads(first_line)
+
+        from runtime.orchestrator import run_orchestrator_turn
 
         asyncio.run(
             run_orchestrator_turn(

@@ -119,6 +119,20 @@ function buildPortablePython() {
     }
   }
 
+  // Windows 下移除 SQLAlchemy 可选无签名 Cython .pyd，强制走同目录内置纯 Python 实现，兼容 Windows 11 智能应用控制
+  if (process.platform === 'win32') {
+    const saDir = join(targetSitePackages, 'sqlalchemy')
+    if (existsSync(saDir)) {
+      for (const sub of ['engine', 'sql', 'util', 'cyextension']) {
+        const dir = join(saDir, sub)
+        if (!existsSync(dir)) continue
+        for (const name of readdirSync(dir)) {
+          if (name.endsWith('.pyd')) rmSync(join(dir, name), { force: true })
+        }
+      }
+    }
+  }
+
   // 3. 移除任何可能残留的 pyvenv.cfg，确保解释器 100% 走相对自身目录寻址
   rmSync(join(outPythonDir, 'pyvenv.cfg'), { force: true })
 

@@ -140,6 +140,12 @@ export class PythonRuntimeBridge {
     await new Promise<void>((resolveTurn) => {
       const child = spawn(pythonExe, [this.runtimeEntry, '--ipc'], {
         cwd: this.projectRoot,
+        env: {
+          ...process.env,
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
+          DISABLE_SQLALCHEMY_CEXT_RUNTIME: '1'
+        },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true
       })
