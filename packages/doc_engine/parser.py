@@ -36,7 +36,7 @@ W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 PARSEABLE_EXTENSIONS = {
     ".pdf", ".docx", ".doc", ".xlsx", ".xls",
     ".txt", ".md", ".csv", ".json", ".yaml", ".yml",
-    ".xml", ".hfzf", ".18zhzb",
+    ".xml", ".hfzf", ".hfszb", ".18zhzb",
 }
 
 CATALOG_ONLY_EXTENSIONS = {
@@ -150,20 +150,24 @@ def _decode_text_bytes(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _validate_zip_container(zf: zipfile.ZipFile) -> None:
-    """校验 ZIP 容器条目上限、路径穿越与加密标记。"""
+def _validate_zip_container(zf: zipfile.ZipFile, *, allow_encrypted_entries: bool = False) -> bool:
+    """校验 ZIP 容器条目上限、路径穿越与加密标记；返回是否包含受口令保护条目。"""
     infos = zf.infolist()
     if len(infos) > MAX_ZIP_ENTRIES:
         raise ValueError(f"压缩条目超出安全上限 ({len(infos)} > {MAX_ZIP_ENTRIES})")
     total = 0
+    has_encrypted = False
     for info in infos:
         if ".." in Path(info.filename).parts or info.filename.startswith(("/", "\\")):
             raise ValueError("检测到非法路径穿越条目")
         if info.flag_bits & 0x1:
-            raise ValueError("文档受密码加密保护，无法离线解析")
+            has_encrypted = True
+            if not allow_encrypted_entries:
+                raise ValueError("文档受密码加密保护，无法离线解析")
         total += info.file_size
         if total > MAX_UNPACKED_BYTES:
             raise ValueError("展开体积超出安全上限")
+    return has_encrypted
 
 
 def is_ignored_temp_file(path: Path) -> bool:
@@ -705,13 +709,59 @@ def _extract_xls_to_markdown(data: bytes, original_path: Path) -> tuple[str, dic
 
 def _extract_xml_or_ebid_container(data: bytes, file_name: str) -> tuple[str, dict[str, Any]]:
     """
-    通用 XML 与电子招投标容器（如 `.xml`、`.18zhzb`、`.hfzf`）自省提取器：
-    1. 提取结构化 XML 节点属性摘要；
-    2. 若检测到节点内嵌 Base64 ZIP 归档（`UEsDBBQ...`），自动在内存中安全探查内部归档清单。
+    通用 XML 与合肥/新点电子招投标容器（`.xml`、`.18zhzb`、`.hfzf`、`.hfszb`）自省提取器：
+    1. 若容器本身为 ZIP 包（`PK\\x03\\x04`），安全枚举内部条目并提取 XML 配置摘要；
+    2. 若为结构化 XML，提取节点属性及内嵌 Base64 归档；
+    3. 若为专有二进制容器头，安全提取内嵌中文工程特征字符串而不抛异常。
     """
+    if data[:4] == b"PK\x03\x04":
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            has_encrypted = _validate_zip_container(zf, allow_encrypted_entries=True)
+            names = zf.namelist()
+            warnings: list[str] = []
+            lines = [
+                f"## 电子招投标压缩容器概览：`{file_name}`（共 {len(names)} 个内部条目）",
+                *[
+                    f"- `{n}` ({zf.getinfo(n).file_size} bytes{', 口令保护' if (zf.getinfo(n).flag_bits & 0x1) else ''})"
+                    for n in names[:80]
+                ],
+            ]
+            if has_encrypted:
+                enc_msg = "电子招投标容器内部条目受交易系统加密保护，已安全登记内部目录清单，详细正文请以同目录导出的招标 PDF/DOCX 为准"
+                warnings.append(enc_msg)
+                lines.append(f"\n> [提示：{enc_msg}]")
+            for inner_n in names:
+                info = zf.getinfo(inner_n)
+                if info.flag_bits & 0x1:
+                    continue
+                if inner_n.lower().endswith(".xml") and info.file_size <= 2 * 1024 * 1024:
+                    try:
+                        sub_md, _ = _extract_xml_or_ebid_container(zf.read(inner_n), inner_n)
+                        lines.append(f"\n### 内部配置 `{inner_n}`\n\n{sub_md[:6000]}")
+                    except Exception:
+                        continue
+            return "\n".join(lines), {"unit_kind": "entries", "unit_count": len(names), "warnings": warnings}
+
     text = _decode_text_bytes(data).lstrip("\ufeff").strip()
-    root = ET.fromstring(text)
-    lines: list[str] = [f"## 结构化容器概览（根节点：`<{root.tag}>`）"]
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        # 兼容新点 CFBF / 混合二进制封装电子标容器：提取连续可读中文与编号词条
+        zh_chunks: list[str] = []
+        for enc in ("utf-8", "utf-16le", "gb18030"):
+            decoded = data.decode(enc, errors="ignore")
+            hits = re.findall(r"[\u4e00-\u9fffA-Za-z0-9（）：:，。、.\-]{8,90}", decoded)
+            for h in hits:
+                if re.search(r"[\u4e00-\u9fff]{4,}", h) and h not in zh_chunks:
+                    zh_chunks.append(h)
+                    if len(zh_chunks) >= 120:
+                        break
+            if len(zh_chunks) >= 60:
+                break
+        body = f"## 电子标专有封装容器摘要：`{file_name}`\n\n" + "\n".join(f"- {c}" for c in zh_chunks[:100])
+        return body, {"unit_kind": "entries", "unit_count": len(zh_chunks), "warnings": ["专有电子标二进制封装，已提取可读工程特征，详细正文请以同目录招标 PDF 为准"]}
+
+    lines = [f"## 结构化容器概览（根节点：`<{root.tag}>`）"]
     if root.attrib:
         attrs_str = " | ".join(f"**{k}**: `{v}`" for k, v in list(root.attrib.items())[:20])
         lines.append(attrs_str)
@@ -953,7 +1003,7 @@ def parse_single_file(
             markdown_body, extra = _extract_xls_to_markdown(data, resolved)
         elif ext == ".csv":
             markdown_body, extra = _extract_csv_to_markdown(data)
-        elif ext in {".xml", ".hfzf", ".18zhzb"} or data.lstrip()[:6].startswith((b"<?xml", b"\xef\xbb\xbf<?x")):
+        elif ext in {".xml", ".hfzf", ".hfszb", ".18zhzb"} or data.lstrip()[:6].startswith((b"<?xml", b"\xef\xbb\xbf<?x")):
             markdown_body, extra = _extract_xml_or_ebid_container(data, resolved.name)
         else:
             markdown_body = _decode_text_bytes(data).replace("\r\n", "\n").strip()
@@ -998,7 +1048,7 @@ def priority_sort_key(path: Path, source_base: Path | None = None) -> tuple[int,
     """
     name = path.name.lower()
     ext = path.suffix.lower()
-    if ext in {".docx", ".doc", ".xlsx", ".xls", ".csv", ".txt", ".md", ".hfzf", ".18zhzb"}:
+    if ext in {".docx", ".doc", ".xlsx", ".xls", ".csv", ".txt", ".md", ".hfzf", ".hfszb", ".18zhzb"}:
         tier = 0
     elif ext == ".pdf" and ("@" not in name and "图纸" not in str(path.parent)):
         tier = 1
