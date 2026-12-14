@@ -2,11 +2,35 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 import sys
 import uuid
 from pathlib import Path
 from typing import Any, Callable
+
+
+def terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """跨平台终止超时或异常挂起的子脚本及其派生的全部孙子进程，避免管道句柄被继承导致 communicate() 永久卡死。"""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+            timeout=5,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 class PythonExecTool:
@@ -79,17 +103,32 @@ class PythonExecTool:
         cmd = [sys.executable, str(target_script), *(args or [])]
         bounded_timeout = max(5, min(int(timeout_sec), 300))
 
-        proc = subprocess.run(
-            cmd,
-            cwd=str(self.workspace_dir),
-            env=self._clean_env(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=bounded_timeout,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(self.workspace_dir),
+            "env": self._clean_env(),
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+        if sys.platform != "win32":
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        try:
+            stdout_str, stderr_str = proc.communicate(timeout=bounded_timeout)
+        except subprocess.TimeoutExpired as exc:
+            terminate_process_tree(proc)
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+            raise TimeoutError(f"Python 子脚本执行超时（>{bounded_timeout}s），已整树强制回收子进程") from exc
+        except BaseException:
+            terminate_process_tree(proc)
+            raise
 
         if self.on_workspace_changed:
             self.on_workspace_changed(".")
@@ -97,6 +136,6 @@ class PythonExecTool:
         return {
             "status": "succeeded" if proc.returncode == 0 else "failed",
             "exit_code": proc.returncode,
-            "stdout": (proc.stdout or "").strip()[-8000:],
-            "stderr": (proc.stderr or "").strip()[-4000:],
+            "stdout": (stdout_str or "").strip()[-8000:],
+            "stderr": (stderr_str or "").strip()[-4000:],
         }

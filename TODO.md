@@ -2,6 +2,10 @@
 
 > **P0 核心高分与防废标技术护城河已全部落地闭环！** 剩余体验打磨与商业分发储备见：[docs/roadmap-todo.md](docs/roadmap-todo.md)
 
+## 中期架构性能优化（方案已就绪，按排期实施）
+
+- [ ] **ARCH-1** Python 薄内核常驻守护进程化与多会话 NDJSON-RPC 多路复用（消除单轮冷启动、主线程流式同步写盘节流、统一主从记忆源）——详细落地设计见：[docs/engine/persistent-python-daemon-plan.md](docs/engine/persistent-python-daemon-plan.md)
+
 ## P1 / P2：次优先级体验打磨与商业分发储备（按需推进）
 
 - [ ] **P1-1** 右栏原生支持 `.png` 配图缩放预览与“青天五维评标得分雷达卡”可视化展示

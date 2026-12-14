@@ -197,53 +197,74 @@ def _kill_process_tree_win32(pid: int) -> None:
 
 def measure_real_page_count(docx_path: Path, timeout_sec: int = 35) -> dict[str, Any]:
     """
-    调用本机真实排版引擎测量 .docx 实际页数（内置短超时 + 进程树强杀防首次激活弹窗死锁兜底）。
+    调用本机真实排版引擎测量 .docx 实际页数（临时副本隔离 + 短超时进程树强杀 + COM 引用显式释放）。
+
+    关键架构保护：
+    - 绝不让 Word/WPS 直接打开 `deliverables/` 下的正式交付文件，而是先拷入隔离临时目录测页；
+      即便任务中途被用户取消或 Office 异常崩溃，正式 `.docx` 也绝不会被锁死，更不会在交付目录残留 `~$` 锁文件。
     优先级：Windows Word/WPS COM → LibreOffice 转 PDF 计页 → 不可用。
     """
     docx_path = Path(docx_path).resolve()
+    if not docx_path.is_file():
+        return {"pages": None, "engine": "unavailable", "error": f"待测页文件不存在: {docx_path}"}
+
     errors: list[str] = []
+    probe_dir = Path(tempfile.mkdtemp(prefix="mayi_page_probe_"))
+    probe_docx = probe_dir / "measure_probe.docx"
+    try:
+        shutil.copy2(docx_path, probe_docx)
 
-    if sys.platform == "win32":
-        ps_path = str(docx_path).replace("'", "''")
-        ps = (
-            "$ErrorActionPreference='Stop';"
-            "$w=New-Object -ComObject Word.Application;$w.Visible=$false;$w.DisplayAlerts=0;"
-            f"try{{$d=$w.Documents.Open('{ps_path}',$false,$true);$d.Repaginate();"
-            "Write-Output ('PAGES=' + $d.ComputeStatistics(2));"
-            "try{$d.Close(0)}catch{}}finally{try{$w.Quit()}catch{}}"
-        )
-        proc: subprocess.Popen[str] | None = None
-        try:
-            proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+        if sys.platform == "win32":
+            ps_path = str(probe_docx).replace("'", "''")
+            ps = (
+                "$ErrorActionPreference='Stop';"
+                "$w=New-Object -ComObject Word.Application;$w.Visible=$false;$w.DisplayAlerts=0;"
+                "$d=$null;"
+                f"try{{$d=$w.Documents.Open('{ps_path}',$false,$true);$d.Repaginate();"
+                "Write-Output ('PAGES=' + $d.ComputeStatistics(2))}"
+                "finally{"
+                "if($d -ne $null){try{$d.Close(0)}catch{};try{[void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($d)}catch{}};"
+                "if($w -ne $null){try{$w.Quit(0)}catch{};try{[void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($w)}catch{}};"
+                "[GC]::Collect();[GC]::WaitForPendingFinalizers()"
+                "}"
             )
-            stdout, stderr = proc.communicate(timeout=timeout_sec)
-            m = re.search(r"PAGES=(\d+)", stdout or "")
-            if m:
-                return {"pages": int(m.group(1)), "engine": "word_com", "error": None}
-            errors.append(f"word_com: {(stderr or stdout or '').strip()[:200]}")
-        except subprocess.TimeoutExpired:
-            if proc is not None:
-                _kill_process_tree_win32(proc.pid)
-            errors.append(f"word_com: 排版测页超时（>{timeout_sec}s，疑似 Office/WPS 激活弹窗阻塞，已安全强杀回收）")
-        except Exception as exc:
-            if proc is not None and proc.poll() is None:
-                _kill_process_tree_win32(proc.pid)
-            errors.append(f"word_com: {exc}")
-
-    soffice = shutil.which("soffice") or shutil.which("libreoffice")
-    if soffice:
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                subprocess.run(
-                    [soffice, "--headless", "--convert-to", "pdf", "--outdir", tmp, str(docx_path)],
-                    capture_output=True,
-                    timeout=timeout_sec,
+            proc: subprocess.Popen[str] | None = None
+            try:
+                proc = subprocess.Popen(
+                    ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                pdfs = list(Path(tmp).glob("*.pdf"))
+                stdout, stderr = proc.communicate(timeout=timeout_sec)
+                m = re.search(r"PAGES=(\d+)", stdout or "")
+                if m:
+                    return {"pages": int(m.group(1)), "engine": "word_com", "error": None}
+                errors.append(f"word_com: {(stderr or stdout or '').strip()[:200]}")
+            except subprocess.TimeoutExpired:
+                if proc is not None:
+                    _kill_process_tree_win32(proc.pid)
+                errors.append(f"word_com: 排版测页超时（>{timeout_sec}s，疑似 Office/WPS 激活弹窗阻塞，已安全强杀回收）")
+            except Exception as exc:
+                if proc is not None and proc.poll() is None:
+                    _kill_process_tree_win32(proc.pid)
+                errors.append(f"word_com: {exc}")
+
+        soffice = shutil.which("soffice") or shutil.which("libreoffice")
+        if soffice:
+            proc_lo: subprocess.Popen[bytes] | None = None
+            try:
+                lo_out = probe_dir / "lo_pdf"
+                lo_out.mkdir(parents=True, exist_ok=True)
+                proc_lo = subprocess.Popen(
+                    [soffice, "--headless", "--convert-to", "pdf", "--outdir", str(lo_out), str(probe_docx)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                proc_lo.communicate(timeout=timeout_sec)
+                pdfs = list(lo_out.glob("*.pdf"))
                 if pdfs:
                     import pypdfium2 as pdfium
 
@@ -253,10 +274,19 @@ def measure_real_page_count(docx_path: Path, timeout_sec: int = 35) -> dict[str,
                     finally:
                         pdf.close()
                 errors.append("libreoffice: 未生成 PDF")
-        except Exception as exc:
-            errors.append(f"libreoffice: {exc}")
+            except subprocess.TimeoutExpired:
+                if proc_lo is not None:
+                    _kill_process_tree_win32(proc_lo.pid)
+                errors.append(f"libreoffice: 转 PDF 超时（>{timeout_sec}s）")
+            except Exception as exc:
+                if proc_lo is not None and proc_lo.poll() is None:
+                    _kill_process_tree_win32(proc_lo.pid)
+                errors.append(f"libreoffice: {exc}")
 
-    return {"pages": None, "engine": "unavailable", "error": "; ".join(errors) or "无可用排版引擎"}
+        return {"pages": None, "engine": "unavailable", "error": "; ".join(errors) or "无可用排版引擎"}
+    finally:
+        # ignore_errors=True 防止 COM 进程退出瞬间短暂延迟释放句柄导致主流程抛异常；系统后续可安全回收临时目录。
+        shutil.rmtree(probe_dir, ignore_errors=True)
 
 
 def _audit_docx_blind_forensics(docx_path: Path, doc: Document) -> list[str]:

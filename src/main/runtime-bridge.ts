@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -52,6 +52,48 @@ export function resolvePythonExecutable(projectRoot: string): string {
     if (cand === 'python' || existsSync(cand)) return cand
   }
   throw new Error('未找到可用的 Python 运行环境，请先执行 pnpm setup:python')
+}
+
+/**
+ * 跨平台整棵回收指定子进程及其派生的全部孙子进程（如 run_python 子脚本、PowerShell 与后台 Word/WPS COM 进程）。
+ * 解决 Windows 下普通 `child.kill()` 仅终止顶层进程、遗留孤儿进程占内存并死锁 `.docx` 交付文件的问题。
+ */
+export function killProcessTree(
+  child: Pick<ChildProcessWithoutNullStreams, 'pid' | 'kill' | 'killed' | 'stdin'>,
+  execSyncFn: typeof spawnSync = spawnSync
+): void {
+  try {
+    // 先关闭标准输入流，使可能挂起在门禁 readline() 上的子线程立即收到 EOF 退出阻塞。
+    child.stdin?.end()
+  } catch {
+    // 忽略已关闭管道异常
+  }
+
+  const pid = child.pid
+  if (typeof pid === 'number' && pid > 0) {
+    if (process.platform === 'win32') {
+      const res = execSyncFn('taskkill', ['/F', '/T', '/PID', String(pid)], {
+        windowsHide: true,
+        stdio: 'ignore'
+      })
+      if (res.status === 0) return
+    } else {
+      try {
+        process.kill(-pid, 'SIGKILL')
+        return
+      } catch {
+        // 未开启独立进程组时回退直接杀死子进程
+      }
+    }
+  }
+
+  try {
+    if (!child.killed) {
+      child.kill('SIGKILL')
+    }
+  } catch {
+    // 进程已退出时忽略
+  }
 }
 
 /**
@@ -301,13 +343,23 @@ export class PythonRuntimeBridge {
   }
 
   /**
-   * 立即终止指定会话正在运行的后台推理子进程。
+   * 立即整树终止指定会话正在运行的后台推理进程及其全部派生子进程。
    */
   cancel(sessionId: string): void {
     const child = this.activeProcesses.get(sessionId)
     if (child) {
-      child.kill()
       this.activeProcesses.delete(sessionId)
+      killProcessTree(child)
+    }
+  }
+
+  /**
+   * 在应用退出或自动热更新重启前，一次性回收所有会话的活动后台进程树，杜绝残留孤儿进程。
+   */
+  cancelAll(): void {
+    for (const [sessionId, child] of this.activeProcesses.entries()) {
+      this.activeProcesses.delete(sessionId)
+      killProcessTree(child)
     }
   }
 }

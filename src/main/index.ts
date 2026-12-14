@@ -87,7 +87,11 @@ app.whenReady().then(() => {
   })
   ipcMain.handle('updater:getState', () => updater.getState())
   ipcMain.handle('updater:check', () => updater.checkForUpdates(false))
-  ipcMain.handle('updater:quitAndInstall', () => updater.quitAndInstall())
+  ipcMain.handle('updater:quitAndInstall', () => {
+    // 热更新覆盖安装前先整树回收所有运行中的 Python/Word 子进程，防止句柄占用导致安装器替换失败。
+    bridge.cancelAll()
+    updater.quitAndInstall()
+  })
 
   ipcMain.handle('session:list', () => store.listSessions())
   ipcMain.handle('session:create', (_e, input?: { title?: string; sourceDir?: string }) => {
@@ -158,6 +162,11 @@ app.whenReady().then(() => {
 
   mainWindow = createMainWindow()
   updater.start()
+
+  // 主应用退出前强制清理全部会话派生的后台进程树，杜绝孤儿进程驻留内存或锁死工作区文档。
+  app.on('before-quit', () => {
+    bridge.cancelAll()
+  })
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) mainWindow = createMainWindow()

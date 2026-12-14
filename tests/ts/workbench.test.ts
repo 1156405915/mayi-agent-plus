@@ -1,8 +1,8 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
-import { extractSourceDirFromPrompt, resolvePythonExecutable } from '../../src/main/runtime-bridge'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { extractSourceDirFromPrompt, killProcessTree, resolvePythonExecutable } from '../../src/main/runtime-bridge'
 import { LocalAppStore } from '../../src/main/store'
 import { resolveSafeWorkspaceFile, validateSourceDirectory } from '../../src/main/workspace-guard'
 
@@ -93,5 +93,45 @@ describe('Mayi Agent Plus 宿主核心单元测试', () => {
     expect(saved.updateUrl).toBe('https://updates.example.com/mayi-plus/')
     expect(saved.visionModel).toBe('qwen3-vl-plus')
     expect(saved.visionApiKey).toBe('sk-vision-demo')
+  })
+
+  it('取消或退出时整树强杀子进程并先关闭 stdin 解除门禁线程阻塞，失败时安全回退 SIGKILL', () => {
+    const endMock = vi.fn()
+    const killMock = vi.fn(() => true)
+    const execOkMock = vi.fn(() => ({ status: 0 }) as unknown as ReturnType<typeof import('node:child_process').spawnSync>)
+
+    // 模拟活动中的 Python 子进程：先关闭 stdin 发送 EOF，再调用 taskkill /F /T /PID 整树回收
+    killProcessTree(
+      {
+        pid: 43210,
+        killed: false,
+        kill: killMock,
+        stdin: { end: endMock } as unknown as import('node:stream').Writable
+      },
+      execOkMock as unknown as typeof import('node:child_process').spawnSync
+    )
+
+    expect(endMock).toHaveBeenCalledTimes(1)
+    if (process.platform === 'win32') {
+      expect(execOkMock).toHaveBeenCalledWith(
+        'taskkill',
+        ['/F', '/T', '/PID', '43210'],
+        expect.objectContaining({ windowsHide: true })
+      )
+      expect(killMock).not.toHaveBeenCalled()
+    }
+
+    // 当系统级 taskkill 返回非 0（如受限环境）时，兜底回退到 child.kill('SIGKILL')
+    const execFailMock = vi.fn(() => ({ status: 1 }) as unknown as ReturnType<typeof import('node:child_process').spawnSync>)
+    killProcessTree(
+      {
+        pid: 43210,
+        killed: false,
+        kill: killMock,
+        stdin: { end: vi.fn() } as unknown as import('node:stream').Writable
+      },
+      execFailMock as unknown as typeof import('node:child_process').spawnSync
+    )
+    expect(killMock).toHaveBeenCalledWith('SIGKILL')
   })
 })

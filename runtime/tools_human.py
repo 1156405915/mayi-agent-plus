@@ -1,6 +1,8 @@
 """原子工具组 5（五步认知进度同步与自适应门禁）：驱动右栏五步看板并在关键规划节点支持人工拍板或在线微调。"""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -40,7 +42,7 @@ class HumanInteractionTool:
         self.emit_event({"type": "steps", "steps": normalized})
         return {"status": "updated", "step_count": len(normalized)}
 
-    def ask_user_gate(
+    async def ask_user_gate(
         self,
         title: str,
         summary: str,
@@ -76,7 +78,12 @@ class HumanInteractionTool:
             "reviewFiles": files,
         })
 
-        resp = self.wait_gate_response(gate_id)
+        # 将阻塞式标准输入读取卸载至后台工作线程（兼容异步回调），保持主事件循环可响应协程取消与清理。
+        raw_wait = self.wait_gate_response
+        if inspect.iscoroutinefunction(raw_wait):
+            resp = await raw_wait(gate_id)
+        else:
+            resp = await asyncio.to_thread(raw_wait, gate_id)
         approved = bool(resp.get("approved", True))
         feedback = str(resp.get("feedback") or "").strip()
 

@@ -6,6 +6,7 @@
 * **核心引擎实现方案**
   * [doc_engine 离线文档标准化与 Word 编译引擎](engine/doc-engine.md)
   * [AgentScope 薄内核与双栏工作台协同机制](engine/runtime-and-workbench.md)
+  * [中期演进：常驻 Python 守护进程与多路复用方案](engine/persistent-python-daemon-plan.md)
 
 * **标杆 Skill 与扩展指南**
   * [01 - 复杂标准长文档编纂 Skill](skills/01-document-authoring.md)
