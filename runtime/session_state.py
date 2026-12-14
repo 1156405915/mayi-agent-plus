@@ -152,6 +152,14 @@ async def compact_memory_if_needed(
     return compacted_any
 
 
+def build_source_switch_notice(old_dir: str, new_dir: str) -> str:
+    """生成“只读资料目录已切换”系统事件文本，提示模型工作区成果仍有效、但新目录需重新感知。"""
+    return (
+        f"[系统事件] 当前会话绑定的只读参考资料目录已由 `{old_dir}` 切换为 `{new_dir}`。"
+        "此前工作区已落盘的草稿、规划文件与已加载的技能规程依然有效；"
+        "但旧目录中的源文件路径不再可用，如需查阅新目录资料，请重新调用 scan_directory 或 ingest_documents。"
+    )
+
 class SessionStateManager:
     """负责 `.workspace/.state/checkpoint.json` 的原子化保存、损坏回退恢复与已加载技能追踪。"""
 
@@ -162,7 +170,12 @@ class SessionStateManager:
         self.backup_path = self.state_dir / "checkpoint.backup.json"
 
     def load(self, current_source_dir: str) -> dict[str, Any] | None:
-        """读取最新检查点；若切换了源资料目录则自动开启新上下文，避免旧目录文件路径混淆。"""
+        """
+        读取最新检查点（主文件损坏时自动回退 `.backup.json`）。
+
+        阶段一改造：切换源资料目录时不再丢弃整份检查点（此前会连同工具历史与已加载技能一起清零），
+        而是照常返回并附带 `source_changed_from` 字段，由编排器向记忆注入显式的目录切换系统事件。
+        """
         for candidate in (self.checkpoint_path, self.backup_path):
             if not candidate.is_file():
                 continue
@@ -170,8 +183,10 @@ class SessionStateManager:
                 data = json.loads(candidate.read_text(encoding="utf-8"))
                 if not isinstance(data, dict) or not isinstance(data.get("memory"), dict):
                     continue
-                if data.get("source_directory") != current_source_dir:
-                    return None
+                saved_dir = data.get("source_directory")
+                data["source_changed_from"] = (
+                    saved_dir if saved_dir and saved_dir != current_source_dir else None
+                )
                 return data
             except (OSError, ValueError, TypeError):
                 continue

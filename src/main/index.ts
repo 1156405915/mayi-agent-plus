@@ -87,8 +87,9 @@ app.whenReady().then(() => {
   })
   ipcMain.handle('updater:getState', () => updater.getState())
   ipcMain.handle('updater:check', () => updater.checkForUpdates(false))
-  ipcMain.handle('updater:quitAndInstall', () => {
-    // 热更新覆盖安装前先整树回收所有运行中的 Python/Word 子进程，防止句柄占用导致安装器替换失败。
+  ipcMain.handle('updater:quitAndInstall', async () => {
+    // 热更新覆盖安装前先优雅停机并整树回收所有 Python/Word 子进程，防止句柄占用导致安装器替换失败。
+    await bridge.shutdown(800)
     bridge.cancelAll()
     updater.quitAndInstall()
   })
@@ -103,7 +104,7 @@ app.whenReady().then(() => {
     return store.createSession(input)
   })
   ipcMain.handle('session:delete', (_e, sessionId: string) => {
-    bridge.cancel(sessionId)
+    bridge.evictSession(sessionId)
     store.deleteSession(sessionId)
   })
   ipcMain.handle('session:setSourceDir', (_e, sessionId: string, sourceDir: string) => {
@@ -161,6 +162,8 @@ app.whenReady().then(() => {
   })
 
   mainWindow = createMainWindow()
+  // 主窗口创建后立即后台静默预热常驻 Python 守护进程，消除用户首轮对话冷启动等待。
+  bridge.prewarm()
   updater.start()
 
   // 主应用退出前强制清理全部会话派生的后台进程树，杜绝孤儿进程驻留内存或锁死工作区文档。

@@ -1,6 +1,7 @@
 """主控 Orchestrator 组装器（M3 深化版）：集成跨轮次检查点恢复、零损耗上下文瘦身、超大输出溢出保护、防死循环熔断与大资料三级导航。"""
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import inspect
@@ -25,6 +26,7 @@ from runtime.model_factory import (
 )
 from runtime.session_state import (
     SessionStateManager,
+    build_source_switch_notice,
     compact_memory_if_needed,
     reconcile_interrupted_tools,
     spill_large_tool_output,
@@ -105,7 +107,12 @@ def _register_monitored_tool(
             }
         else:
             try:
-                value = fn(*args, **kwargs)
+                # 同步阻塞型工具（run_python / OCR / 蓝图视觉 HTTP 等）卸载至工作线程执行：
+                # 常驻守护模式下多个会话共享同一事件循环，若在循环线程内同步阻塞将冻结所有会话的流式输出与取消响应。
+                if inspect.iscoroutinefunction(fn):
+                    value = await fn(*args, **kwargs)
+                else:
+                    value = await asyncio.to_thread(fn, *args, **kwargs)
                 if inspect.isawaitable(value):
                     value = await value
                 failed = isinstance(value, dict) and value.get("status") in ("failed", "error")
@@ -184,8 +191,16 @@ async def run_orchestrator_turn(
     auto_approve: bool = False,
     model_override: Any = None,
     reasoning_model_override: Any = None,
+    http_client: httpx.AsyncClient | None = None,
+    process_registry: set[Any] | None = None,
 ) -> dict[str, Any]:
-    """执行单轮完整的主控智能体推理，支持多模型角色分工路由、跨轮次检查点恢复、悬空工具自愈与上下文无损压缩。"""
+    """
+    执行单轮完整的主控智能体推理，支持多模型角色分工路由、跨轮次检查点恢复、悬空工具自愈与上下文无损压缩。
+
+    常驻守护模式扩展参数：
+    - `http_client`：守护进程全局共享的连接池（由调用方负责关闭），免去每轮 TCP/TLS 握手；
+    - `process_registry`：所属会话的活动子进程登记表，取消时可定点整树强杀该会话名下的脚本进程。
+    """
     workspace_dir = Path(request["workspace"]).resolve()
     source_dir = Path(request.get("source_directory") or workspace_dir).resolve()
     workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -230,7 +245,14 @@ async def run_orchestrator_turn(
         on_progress_event=lambda label: emit({"type": "activity", "label": label}),
         vision_config=vision_cfg,
     )
-    exec_tool = PythonExecTool(project_root, workspace_dir, source_dir, skills_root, on_workspace_changed=notify_ws_change)
+    exec_tool = PythonExecTool(
+        project_root,
+        workspace_dir,
+        source_dir,
+        skills_root,
+        on_workspace_changed=notify_ws_change,
+        process_registry=process_registry,
+    )
     human_tool = HumanInteractionTool(
         workspace_dir,
         emit_event=intercept_emit,
@@ -253,7 +275,10 @@ async def run_orchestrator_turn(
         },
     })
 
-    http_client = httpx.AsyncClient(follow_redirects=True) if model_override is None else None
+    # 外部传入共享连接池时复用且不关闭；否则按轮创建并在本轮结束时释放。
+    owns_http_client = model_override is None and http_client is None
+    if owns_http_client:
+        http_client = httpx.AsyncClient(follow_redirects=True)
     try:
         main_model = (
             model_override
@@ -373,6 +398,11 @@ async def run_orchestrator_turn(
             repaired = await reconcile_interrupted_tools(agent.memory)
             if repaired:
                 emit({"type": "log", "event": "state.reconciled_interrupted_tools", "metadata": {"count": repaired}})
+            # 切换资料目录时保留历史记忆与技能，仅注入显式系统事件，避免模型沿用旧目录下已失效的源文件路径。
+            old_source = saved_checkpoint.get("source_changed_from")
+            if old_source:
+                await agent.memory.add(Msg("system", build_source_switch_notice(old_source, str(source_dir)), "system"))
+                emit({"type": "log", "event": "state.source_directory_switched", "metadata": {"from": old_source}})
         else:
             for msg in (request.get("history") or [])[-16:]:
                 role = msg.get("role")
@@ -448,5 +478,5 @@ async def run_orchestrator_turn(
         emit(result_event)
         return result_event
     finally:
-        if http_client is not None:
+        if owns_http_client and http_client is not None:
             await http_client.aclose()

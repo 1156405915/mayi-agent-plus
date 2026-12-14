@@ -4,8 +4,17 @@ import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import type { ChatMessage, CognitiveStep, RendererEvent, ToolExecutionRecord } from '../shared/protocol'
+import { DaemonSupervisor, type DaemonSupervisorOptions } from './daemon-supervisor'
 import type { LocalAppStore } from './store'
+import { ThrottledMessageSink } from './stream-throttle'
 import { validateSourceDirectory } from './workspace-guard'
+
+export type RuntimeExecutionMode = 'daemon' | 'oneshot'
+
+export interface RuntimeBridgeOptions {
+  mode?: RuntimeExecutionMode
+  daemonOptions?: DaemonSupervisorOptions
+}
 
 /**
  * 从用户消息中智能识别显式附带的本地文件夹路径（支持带引号含空格路径，或未加引号的连续路径Token）。
@@ -97,23 +106,49 @@ export function killProcessTree(
 }
 
 /**
- * 管理 Electron 主进程与 Python AgentScope 薄内核之间的 NDJSON 流式会话、门禁响应与进程中断。
+ * 解析当前生效的 Python 运行时调度模式：默认启用 `daemon` 常驻多路复用，支持 `MAYI_RUNTIME_MODE=oneshot` 一键回退。
+ */
+export function resolveRuntimeMode(explicit?: RuntimeExecutionMode): RuntimeExecutionMode {
+  if (explicit) return explicit
+  return (process.env.MAYI_RUNTIME_MODE || '').trim().toLowerCase() === 'oneshot' ? 'oneshot' : 'daemon'
+}
+
+/**
+ * 管理 Electron 主进程与 Python AgentScope 薄内核之间的会话调度、流式节流、门禁响应与进程生命周期。
+ * - 默认模式（`daemon`）：委托 `DaemonSupervisor` 复用单一常驻 Python 守护进程，零冷启动开销；
+ * - 兼容模式（`oneshot`）：保持每轮 `spawn --ipc` 独立子进程，便于紧急排障对比。
  */
 export class PythonRuntimeBridge {
+  private readonly mode: RuntimeExecutionMode
+  private readonly supervisor: DaemonSupervisor | null
   private readonly activeProcesses = new Map<string, ChildProcessWithoutNullStreams>()
 
   constructor(
     private readonly projectRoot: string,
     private readonly runtimeEntry: string,
     private readonly store: LocalAppStore,
-    private readonly emitToRenderer: (event: RendererEvent) => void
-  ) {}
+    private readonly emitToRenderer: (event: RendererEvent) => void,
+    options: RuntimeBridgeOptions = {}
+  ) {
+    this.mode = resolveRuntimeMode(options.mode)
+    this.supervisor =
+      this.mode === 'daemon'
+        ? new DaemonSupervisor(projectRoot, runtimeEntry, options.daemonOptions)
+        : null
+  }
+
+  /**
+   * 应用就绪后在后台静默预热常驻 Python 守护进程（`oneshot` 模式下为空操作）。
+   */
+  prewarm(): void {
+    this.supervisor?.prewarm()
+  }
 
   /**
    * 启动一轮用户对话推理，实时将流式增量、工具调用、五步进度与门禁卡片推送至前端工作台。
    */
   async runTurn(sessionId: string, prompt: string): Promise<void> {
-    if (this.activeProcesses.has(sessionId)) {
+    if (this.isSessionBusy(sessionId)) {
       throw new Error('当前会话已有正在执行的任务，请先等待完成或点击停止')
     }
 
@@ -156,27 +191,179 @@ export class PythonRuntimeBridge {
     this.emitToRenderer({ type: 'message.updated', sessionId, message: assistantMsg })
 
     const settings = this.store.getSettings()
-    const pythonExe = resolvePythonExecutable(this.projectRoot)
-    const historyPayload = previousMessages
-      .filter((m) => !m.isError && m.text.trim())
-      .slice(-16)
-      .map((m) => ({ role: m.role, content: m.text }))
+    // 消除主从双份记忆分裂：当工作区权威 checkpoint.json 已存在时不再重复灌入纯文本历史，仅在无检查点的旧会话冷迁移时传入种子。
+    const checkpointPath = join(session.workspaceDir, '.workspace', '.state', 'checkpoint.json')
+    const historyPayload = existsSync(checkpointPath)
+      ? []
+      : previousMessages
+          .filter((m) => !m.isError && m.text.trim())
+          .slice(-16)
+          .map((m) => ({ role: m.role, content: m.text }))
 
+    const configPayload = {
+      api_key: settings.apiKey,
+      base_url: settings.baseUrl,
+      model: settings.model,
+      reasoning_model: settings.reasoningModel || '',
+      vision_base_url: settings.visionBaseUrl || '',
+      vision_api_key: settings.visionApiKey || '',
+      vision_model: settings.visionModel || 'qwen3-vl-plus',
+      auto_approve_gates: settings.autoApproveGates
+    }
+
+    // 流式 delta / 工具状态走双层节流（40ms UI 合并 + 400ms 磁盘节流），关键节点走 flush 立即落盘。
+    const sink = new ThrottledMessageSink(
+      (msg) => this.store.upsertMessage(sessionId, msg),
+      (msg) => this.emitToRenderer({ type: 'message.updated', sessionId, message: msg })
+    )
+    const touchAssistant = (): void => sink.touch(assistantMsg)
+    const syncAssistant = (): void => sink.flush(assistantMsg)
+
+    const handleEventFrame = (frame: Record<string, unknown>): void => {
+      const type = String(frame.type || '')
+      if (type === 'delta') {
+        assistantMsg.text += String(frame.text || '')
+        touchAssistant()
+      } else if (type === 'tool') {
+        const exec = frame.execution as ToolExecutionRecord
+        if (!exec?.id) return
+        const idx = assistantMsg.tools.findIndex((t) => t.id === exec.id)
+        if (idx >= 0) {
+          assistantMsg.tools[idx] = exec
+        } else {
+          assistantMsg.tools.push(exec)
+        }
+        touchAssistant()
+      } else if (type === 'steps') {
+        const steps = (frame.steps as CognitiveStep[]) || []
+        session = this.store.saveSession({ ...session, steps })
+        this.emitToRenderer({ type: 'session.updated', session })
+      } else if (type === 'workspace_changed') {
+        const files = this.store.scanWorkspaceFiles(sessionId)
+        this.emitToRenderer({
+          type: 'workspace.files',
+          sessionId,
+          files,
+          changedPath: typeof frame.path === 'string' ? frame.path : undefined
+        })
+      } else if (type === 'activity') {
+        this.emitToRenderer({
+          type: 'activity.status',
+          sessionId,
+          label: String(frame.label || '')
+        })
+      } else if (type === 'subagent_status') {
+        this.emitToRenderer({
+          type: 'subagent.status',
+          sessionId,
+          id: String(frame.id || ''),
+          title: String(frame.title || ''),
+          status: String(frame.status || '')
+        })
+      } else if (type === 'gate') {
+        assistantMsg.gate = {
+          id: String(frame.id || ''),
+          kind: String(frame.kind || 'plan_approval'),
+          title: String(frame.title || '请确认规划方案'),
+          summary: String(frame.summary || ''),
+          reviewFiles: Array.isArray(frame.reviewFiles) ? frame.reviewFiles.map(String) : [],
+          resolved: false
+        }
+        session = this.store.saveSession({ ...session, status: 'waiting_gate' })
+        this.emitToRenderer({ type: 'session.updated', session })
+        syncAssistant()
+      } else if (type === 'result') {
+        const finalText = String(frame.text || '').trim()
+        if (finalText && !assistantMsg.text.trim()) {
+          assistantMsg.text = finalText
+        }
+        syncAssistant()
+        const files = this.store.scanWorkspaceFiles(sessionId)
+        this.emitToRenderer({ type: 'workspace.files', sessionId, files })
+      } else if (type === 'error') {
+        assistantMsg.isError = true
+        assistantMsg.text = assistantMsg.text
+          ? `${assistantMsg.text}\n\n⚠️ 执行中止：${String(frame.message || '未知错误')}`
+          : `⚠️ 执行错误：${String(frame.message || '未知错误')}`
+        syncAssistant()
+      }
+    }
+
+    const finalizeAssistantState = (succeeded: boolean, fallbackNotice?: string, markError = false): void => {
+      for (const tool of assistantMsg.tools) {
+        if (tool.status === 'running') {
+          tool.status = succeeded ? 'succeeded' : 'failed'
+        }
+      }
+      if (assistantMsg.gate && !assistantMsg.gate.resolved) {
+        assistantMsg.gate = {
+          ...assistantMsg.gate,
+          resolved: true,
+          approved: false,
+          feedback: '任务已中止'
+        }
+      }
+      if (markError) {
+        assistantMsg.isError = true
+      }
+      if (fallbackNotice) {
+        if (!assistantMsg.text.trim()) {
+          assistantMsg.text = fallbackNotice
+        } else if (markError && !assistantMsg.text.includes('⚠️')) {
+          assistantMsg.text = `${assistantMsg.text}\n\n${fallbackNotice}`
+        }
+      }
+      syncAssistant()
+      sink.dispose()
+      try {
+        const current = this.store.getSession(sessionId)
+        const finalStatus = assistantMsg.isError ? 'error' : 'idle'
+        session = this.store.saveSession({ ...current, status: finalStatus })
+        this.emitToRenderer({ type: 'session.updated', session })
+      } catch {
+        // 会话在运行期间已被用户主动删除时忽略状态回写
+      }
+    }
+
+    if (this.supervisor) {
+      try {
+        const outcome = await this.supervisor.runTurn(
+          {
+            sessionId,
+            workspace: session.workspaceDir,
+            sourceDirectory: session.sourceDir,
+            prompt: prompt.trim(),
+            history: historyPayload,
+            config: configPayload
+          },
+          handleEventFrame
+        )
+        if (outcome.status === 'ok') {
+          finalizeAssistantState(true)
+        } else if (outcome.status === 'cancelled') {
+          finalizeAssistantState(
+            false,
+            '⏹️ 任务已停止（当前工作区已落盘成果与检查点均完整保留，可随时发送“继续”恢复）。',
+            false
+          )
+        } else {
+          finalizeAssistantState(false, `⚠️ 执行错误：${outcome.message || '未知错误'}`, true)
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        finalizeAssistantState(false, `⚠️ 守护进程启动或调度失败：${msg}`, true)
+      }
+      return
+    }
+
+    // 兼容回退分支（MAYI_RUNTIME_MODE=oneshot）：每轮拉起独立 Python --ipc 子进程
+    const pythonExe = resolvePythonExecutable(this.projectRoot)
     const requestPayload = {
       workspace: session.workspaceDir,
       source_directory: session.sourceDir,
       prompt: prompt.trim(),
       history: historyPayload,
-      config: {
-        api_key: settings.apiKey,
-        base_url: settings.baseUrl,
-        model: settings.model,
-        reasoning_model: settings.reasoningModel || '',
-        vision_base_url: settings.visionBaseUrl || '',
-        vision_api_key: settings.visionApiKey || '',
-        vision_model: settings.visionModel || 'qwen3-vl-plus',
-        auto_approve_gates: settings.autoApproveGates
-      }
+      config: configPayload
     }
 
     await new Promise<void>((resolveTurn) => {
@@ -197,81 +384,6 @@ export class PythonRuntimeBridge {
       let stderrText = ''
       const outDecoder = new StringDecoder('utf8')
       const errDecoder = new StringDecoder('utf8')
-
-      const syncAssistant = (): void => {
-        this.store.upsertMessage(sessionId, assistantMsg)
-        this.emitToRenderer({ type: 'message.updated', sessionId, message: { ...assistantMsg, tools: [...assistantMsg.tools] } })
-      }
-
-      const handleEventFrame = (frame: Record<string, unknown>): void => {
-        const type = String(frame.type || '')
-        if (type === 'delta') {
-          assistantMsg.text += String(frame.text || '')
-          syncAssistant()
-        } else if (type === 'tool') {
-          const exec = frame.execution as ToolExecutionRecord
-          if (!exec?.id) return
-          const idx = assistantMsg.tools.findIndex((t) => t.id === exec.id)
-          if (idx >= 0) {
-            assistantMsg.tools[idx] = exec
-          } else {
-            assistantMsg.tools.push(exec)
-          }
-          syncAssistant()
-        } else if (type === 'steps') {
-          const steps = (frame.steps as CognitiveStep[]) || []
-          session = this.store.saveSession({ ...session, steps })
-          this.emitToRenderer({ type: 'session.updated', session })
-        } else if (type === 'workspace_changed') {
-          const files = this.store.scanWorkspaceFiles(sessionId)
-          this.emitToRenderer({
-            type: 'workspace.files',
-            sessionId,
-            files,
-            changedPath: typeof frame.path === 'string' ? frame.path : undefined
-          })
-        } else if (type === 'activity') {
-          this.emitToRenderer({
-            type: 'activity.status',
-            sessionId,
-            label: String(frame.label || '')
-          })
-        } else if (type === 'subagent_status') {
-          this.emitToRenderer({
-            type: 'subagent.status',
-            sessionId,
-            id: String(frame.id || ''),
-            title: String(frame.title || ''),
-            status: String(frame.status || '')
-          })
-        } else if (type === 'gate') {
-          assistantMsg.gate = {
-            id: String(frame.id || ''),
-            kind: String(frame.kind || 'plan_approval'),
-            title: String(frame.title || '请确认规划方案'),
-            summary: String(frame.summary || ''),
-            reviewFiles: Array.isArray(frame.reviewFiles) ? frame.reviewFiles.map(String) : [],
-            resolved: false
-          }
-          session = this.store.saveSession({ ...session, status: 'waiting_gate' })
-          this.emitToRenderer({ type: 'session.updated', session })
-          syncAssistant()
-        } else if (type === 'result') {
-          const finalText = String(frame.text || '').trim()
-          if (finalText && !assistantMsg.text.trim()) {
-            assistantMsg.text = finalText
-          }
-          syncAssistant()
-          const files = this.store.scanWorkspaceFiles(sessionId)
-          this.emitToRenderer({ type: 'workspace.files', sessionId, files })
-        } else if (type === 'error') {
-          assistantMsg.isError = true
-          assistantMsg.text = assistantMsg.text
-            ? `${assistantMsg.text}\n\n⚠️ 执行中止：${String(frame.message || '未知错误')}`
-            : `⚠️ 执行错误：${String(frame.message || '未知错误')}`
-          syncAssistant()
-        }
-      }
 
       child.stdout.on('data', (chunk: Buffer) => {
         stdoutRest += outDecoder.write(chunk)
@@ -295,17 +407,11 @@ export class PythonRuntimeBridge {
 
       child.on('close', (code) => {
         this.activeProcesses.delete(sessionId)
-        for (const tool of assistantMsg.tools) {
-          if (tool.status === 'running') tool.status = code === 0 ? 'succeeded' : 'failed'
-        }
-        if (code !== 0 && !assistantMsg.isError && !assistantMsg.text.trim()) {
-          assistantMsg.isError = true
-          assistantMsg.text = `任务已停止或异常退出 (code=${code})${stderrText.trim() ? `\n${stderrText.trim().slice(-600)}` : ''}`
-        }
-        syncAssistant()
-        const finalStatus = assistantMsg.isError ? 'error' : 'idle'
-        session = this.store.saveSession({ ...this.store.getSession(sessionId), status: finalStatus })
-        this.emitToRenderer({ type: 'session.updated', session })
+        const failed = code !== 0 && !assistantMsg.isError && !assistantMsg.text.trim()
+        const notice = failed
+          ? `任务已停止或异常退出 (code=${code})${stderrText.trim() ? `\n${stderrText.trim().slice(-600)}` : ''}`
+          : undefined
+        finalizeAssistantState(code === 0, notice, failed || Boolean(assistantMsg.isError))
         resolveTurn()
       })
 
@@ -314,11 +420,22 @@ export class PythonRuntimeBridge {
   }
 
   /**
-   * 将前端用户对门禁卡片的确认或修改意见写回正在挂起等待的 Python 子进程。
+   * 判断指定会话是否正在执行推理任务。
+   */
+  isSessionBusy(sessionId: string): boolean {
+    if (this.supervisor) {
+      return this.supervisor.hasActiveTurn(sessionId)
+    }
+    return this.activeProcesses.has(sessionId)
+  }
+
+  /**
+   * 将前端用户对门禁卡片的确认或修改意见写回正在挂起等待的后台会话。
    */
   respondToGate(sessionId: string, gateId: string, approved: boolean, feedback = ''): void {
-    const child = this.activeProcesses.get(sessionId)
-    if (!child) throw new Error('该门禁对应的后台任务已结束，请直接发送新消息继续')
+    if (!this.isSessionBusy(sessionId)) {
+      throw new Error('该门禁对应的后台任务已结束，请直接发送新消息继续')
+    }
 
     const messages = this.store.getMessages(sessionId)
     const targetMsg = messages.find((m) => m.gate?.id === gateId)
@@ -331,7 +448,13 @@ export class PythonRuntimeBridge {
     const updatedSession = this.store.saveSession({ ...this.store.getSession(sessionId), status: 'running' })
     this.emitToRenderer({ type: 'session.updated', session: updatedSession })
 
-    child.stdin.write(
+    if (this.supervisor) {
+      this.supervisor.respondGate(sessionId, gateId, approved, feedback)
+      return
+    }
+
+    const child = this.activeProcesses.get(sessionId)
+    child?.stdin.write(
       JSON.stringify({
         type: 'gate_response',
         id: gateId,
@@ -343,9 +466,13 @@ export class PythonRuntimeBridge {
   }
 
   /**
-   * 立即整树终止指定会话正在运行的后台推理进程及其全部派生子进程。
+   * 立即终止指定会话当前推理轮次（常驻模式下走协程软取消 + 定点子进程回收，不重启守护进程）。
    */
   cancel(sessionId: string): void {
+    if (this.supervisor) {
+      this.supervisor.cancelTurn(sessionId)
+      return
+    }
     const child = this.activeProcesses.get(sessionId)
     if (child) {
       this.activeProcesses.delete(sessionId)
@@ -354,9 +481,35 @@ export class PythonRuntimeBridge {
   }
 
   /**
-   * 在应用退出或自动热更新重启前，一次性回收所有会话的活动后台进程树，杜绝残留孤儿进程。
+   * 删除会话时清理守护进程内的内存 Actor 与可能派生的活动进程。
+   */
+  evictSession(sessionId: string): void {
+    if (this.supervisor) {
+      this.supervisor.evictSession(sessionId)
+      return
+    }
+    this.cancel(sessionId)
+  }
+
+  /**
+   * 异步优雅关闭常驻守护进程与所有活动子进程（用于热更新安装前或优雅退出）。
+   */
+  async shutdown(timeoutMs = 800): Promise<void> {
+    this.killOneshotProcesses()
+    if (this.supervisor) {
+      await this.supervisor.shutdown(timeoutMs)
+    }
+  }
+
+  /**
+   * 在应用退出瞬间同步兜底回收常驻守护进程与所有会话后台进程树，杜绝残留孤儿进程。
    */
   cancelAll(): void {
+    this.killOneshotProcesses()
+    this.supervisor?.forceKillSync()
+  }
+
+  private killOneshotProcesses(): void {
     for (const [sessionId, child] of this.activeProcesses.entries()) {
       this.activeProcesses.delete(sessionId)
       killProcessTree(child)

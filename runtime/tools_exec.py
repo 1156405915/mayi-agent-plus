@@ -43,12 +43,15 @@ class PythonExecTool:
         source_dir: Path,
         skills_root: Path,
         on_workspace_changed: Callable[[str], None] | None = None,
+        process_registry: set[Any] | None = None,
     ):
         self.project_root = project_root.resolve()
         self.workspace_dir = workspace_dir.resolve()
         self.source_dir = source_dir.resolve()
         self.skills_root = skills_root.resolve()
         self.on_workspace_changed = on_workspace_changed
+        # 常驻守护模式下由所属会话提供的活动子进程登记表，用于“停止任务”时定点整树回收。
+        self.process_registry = process_registry
 
     def _clean_env(self) -> dict[str, str]:
         """构造剥离模型 API 密钥的干净运行环境变量，同时注入工作区、源目录与内部引擎模块路径。"""
@@ -117,6 +120,8 @@ class PythonExecTool:
             popen_kwargs["start_new_session"] = True
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
+        if self.process_registry is not None:
+            self.process_registry.add(proc)
         try:
             stdout_str, stderr_str = proc.communicate(timeout=bounded_timeout)
         except subprocess.TimeoutExpired as exc:
@@ -129,6 +134,9 @@ class PythonExecTool:
         except BaseException:
             terminate_process_tree(proc)
             raise
+        finally:
+            if self.process_registry is not None:
+                self.process_registry.discard(proc)
 
         if self.on_workspace_changed:
             self.on_workspace_changed(".")

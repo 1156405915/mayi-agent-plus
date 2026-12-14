@@ -2,6 +2,12 @@
 
 本文针对全量架构审计中识别的 **高危缺陷三（单轮冷启动 `spawn` 开销、主线程流式同步写盘风暴、主从双份记忆分裂）**，给出可直接排期落地的常驻 Python 守护进程架构改造方案。
 
+> [!TIP]
+> **实施状态：M13 三阶段平滑迁移已全部落地并通过全量单测验收！**
+> - **Phase 1（已落地）**：`src/main/stream-throttle.ts` 双层流式节流（`40ms` UI 合并 + `400ms` 磁盘原子落盘）+ `SessionStateManager` 切换源资料目录保留记忆与技能并注入系统通知；
+> - **Phase 2（已落地）**：`runtime/daemon.py` 多会话 `SessionActor` 多路复用、`asyncio.Future` 门禁零线程唤醒、共享 `httpx.AsyncClient` 连接池、会话级子进程定向整树回收与空闲 LRU / RapidOCR 内存释放（同时 100% 保留 `runtime/main.py --ipc` 兼容模式）；
+> - **Phase 3（已落地）**：`src/main/daemon-supervisor.ts` 后台静默预热、心跳与高内存无感滚动重启、指数退避崩溃自愈 + 熔断保护，默认启用常驻守护模式并支持 `MAYI_RUNTIME_MODE=oneshot` 一键回退。
+
 > [!IMPORTANT]
 > **前置边界说明**
 > - **高危缺陷一（`run_python` 解释器自由度）**：保持现状，不做权限阉割，确保大模型编写复杂统计、校验与矢量绘图脚本的灵活性。
@@ -219,24 +225,24 @@ flowchart LR
 
 为保证现有已验收的 M1~M12 功能（特别是青天质检、多模型路由、自动热更新）零回归风险，建议分三个紧凑阶段落地：
 
-### Phase 1：流式 I/O 节流与记忆源统一（约 0.5 天，零协议改动）
-- **改动文件**：`src/main/store.ts`、`src/main/runtime-bridge.ts`、`runtime/session_state.py`、`runtime/orchestrator.py`。
+### Phase 1：流式 I/O 节流与记忆源统一（✅ 已完成验收）
+- **落地文件**：`src/main/stream-throttle.ts`、`src/main/store.ts`、`src/main/runtime-bridge.ts`、`runtime/session_state.py`、`runtime/orchestrator.py`、`tests/ts/stream-throttle.test.ts`、`tests/python/test_m13_phase1_continuity.py`。
 - **交付内容**：
-  1. 落地 `40ms` UI 流式合并广播 + `400ms` 异步原子落盘节流器（退出与终态强制 `flush`）；
+  1. 落地 `40ms` UI 流式合并广播 + `400ms` 原子落盘节流器（门禁、退出与终态强制 `flush` 零丢字）；
   2. 修复 `SessionStateManager.load()` 切换 `source_directory` 时的平滑系统通知注入，不再清空历史记忆与已加载技能。
 
-### Phase 2：Python 多路复用常驻守护内核（约 1 ~ 1.5 天，双模并存）
-- **改动文件**：新增 `runtime/daemon.py`、微调 `runtime/tools_exec.py`（支持向所属 `SessionActor` 登记活动子进程 `Popen` 句柄）与 `runtime/orchestrator.py`（共享 `httpx.AsyncClient` 连接池）。
+### Phase 2：Python 多路复用常驻守护内核（✅ 已完成验收）
+- **落地文件**：`runtime/daemon.py`、`runtime/main.py`、`runtime/tools_exec.py`、`runtime/tools_subagent.py`、`runtime/orchestrator.py`、`tests/python/test_m13_phase2_daemon.py`。
 - **交付内容**：
-  1. 实现 `RuntimeDaemon`、`SessionActor`、`asyncio.Future` 门禁唤醒、单会话 `turn.cancel` 软取消及 30 分钟空闲 LRU 内存释放；
+  1. 实现 `RuntimeDaemon`、`SessionActor`、`asyncio.Future` 门禁唤醒、同步工具 `asyncio.to_thread` 线程卸载、单会话 `turn.cancel` 软取消及 30 分钟空闲 LRU / 10 分钟 OCR 内存释放；
   2. `runtime/main.py` 新增 `--daemon` 启动入口，同时 100% 保留 `--ipc` 单轮模式与 CLI 模式。
 
-### Phase 3：Electron `DaemonSupervisor` 切换与全链路压测（约 1 天）
-- **改动文件**：新增 `src/main/daemon-supervisor.ts`，升级 `src/main/runtime-bridge.ts` 与 `src/main/index.ts`，新增 `tests/python/test_daemon_multiplexing.py` 与 `tests/ts/daemon-supervisor.test.ts`。
+### Phase 3：Electron `DaemonSupervisor` 切换与全链路压测（✅ 已完成验收）
+- **落地文件**：`src/main/daemon-supervisor.ts`、`src/main/runtime-bridge.ts`、`src/main/index.ts`、`tests/ts/daemon-supervisor.test.ts`。
 - **交付内容**：
-  1. 默认启用常驻守护模式，并保留环境变量 `MAYI_RUNTIME_MODE=oneshot` 一键回退开关；
-  2. 对接 `before-quit` 与 `updater:quitAndInstall` 优雅停机 + `killProcessTree` 双重兜底；
-  3. 通过四大专项压测用例（多会话并发互不串台、A 会话取消不影响 B 会话、守护进程被人工 `kill -9` 后 500ms 内自动重拉起恢复、空闲淘汰后无损热恢复）。
+  1. 默认启用常驻守护模式（窗口启动即静默预热），并保留环境变量 `MAYI_RUNTIME_MODE=oneshot` 一键回退开关；
+  2. 消除主从双份记忆分裂（当工作区存在权威 `checkpoint.json` 时不再重复灌入纯文本 `history`），对接 `before-quit` 与 `updater:quitAndInstall` 优雅停机 + `killProcessTree` 双重兜底；
+  3. 通过多会话并发互不串台、A 会话取消不影响 B 会话、守护进程崩溃指数退避重拉起与熔断、高 RSS 空闲滚动重启及跨语言真实进程联调测试。
 
 ### 预期量化收益对比
 

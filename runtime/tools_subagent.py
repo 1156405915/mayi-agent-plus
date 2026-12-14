@@ -54,7 +54,11 @@ def _wrap_sub_tool(workspace_dir: Path, fn: Callable[..., Any]) -> Callable[...,
     async def _wrapped(*args, **kwargs):
         call_id = uuid.uuid4().hex
         try:
-            res = fn(*args, **kwargs)
+            # 同步阻塞型工具卸载至工作线程，避免并发子代理的 OCR/视觉请求串行冻结共享事件循环。
+            if inspect.iscoroutinefunction(fn):
+                res = await fn(*args, **kwargs)
+            else:
+                res = await asyncio.to_thread(fn, *args, **kwargs)
             if inspect.isawaitable(res):
                 res = await res
         except Exception as exc:

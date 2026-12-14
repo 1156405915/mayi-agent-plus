@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { extname, join, relative } from 'node:path'
 import type { AppSettings, ChatMessage, CognitiveStep, SessionRecord, WorkspaceFileItem } from '../shared/protocol'
 
@@ -21,6 +21,22 @@ const DEFAULT_SETTINGS: AppSettings = {
   visionModel: process.env.MAYI_VISION_MODEL || 'qwen3-vl-plus',
   autoApproveGates: false,
   updateUrl: process.env.MAYI_UPDATE_URL || ''
+}
+
+/**
+ * 以“临时文件 + 原子重命名”方式写入 JSON，避免流式写盘中途崩溃或断电导致消息文件被截断损坏。
+ * 若目标文件被杀毒软件等短暂占用导致重命名失败，则回退为直接覆盖写入，保证数据不丢。
+ */
+function writeJsonAtomic(target: string, data: unknown): void {
+  const encoded = JSON.stringify(data, null, 2)
+  const tmp = `${target}.${process.pid}.tmp`
+  try {
+    writeFileSync(tmp, encoded, 'utf8')
+    renameSync(tmp, target)
+  } catch {
+    rmSync(tmp, { force: true })
+    writeFileSync(target, encoded, 'utf8')
+  }
 }
 
 /**
@@ -161,7 +177,7 @@ export class LocalAppStore {
     } else {
       list.push(message)
     }
-    writeFileSync(join(this.messagesDir, `${sessionId}.json`), JSON.stringify(list, null, 2), 'utf8')
+    writeJsonAtomic(join(this.messagesDir, `${sessionId}.json`), list)
     return message
   }
 

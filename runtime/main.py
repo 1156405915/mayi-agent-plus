@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="Mayi Agent Plus Python Runtime")
     parser.add_argument("--ipc", action="store_true", help="启用与 Electron 主进程的 NDJSON 双向流模式")
+    parser.add_argument("--daemon", action="store_true", help="启用常驻守护多会话多路复用模式（协议 v2）")
     parser.add_argument("--auto-approve", action="store_true", help="调试或无人值守测试时自动放行门禁")
     parser.add_argument("--workspace", help="独立 CLI 运行时的工作区目录")
     parser.add_argument("--source", help="独立 CLI 运行时的只读源资料目录")
@@ -34,9 +36,20 @@ def main() -> int:
     protocol_stdout = sys.stdout
     sys.stdout = sys.stderr
 
+    if args.daemon:
+        # 常驻守护模式：一次预热、长期服务多个会话，直到宿主发送 shutdown 或管道断开。
+        from runtime.daemon import run_daemon_stdio
+
+        return asyncio.run(run_daemon_stdio(PROJECT_ROOT, protocol_stdout))
+
+    emit_lock = threading.Lock()
+
     def emit(event: dict[str, Any]) -> None:
-        protocol_stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
-        protocol_stdout.flush()
+        # 同步工具已卸载到工作线程执行，加锁防止多线程并发事件交错写坏同一行 NDJSON。
+        line = json.dumps(event, ensure_ascii=False) + "\n"
+        with emit_lock:
+            protocol_stdout.write(line)
+            protocol_stdout.flush()
 
     def wait_gate_response(gate_id: str) -> dict[str, Any]:
         """在 IPC 模式下阻塞读取宿主发回的门禁响应帧。"""
