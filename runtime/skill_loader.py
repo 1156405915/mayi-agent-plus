@@ -1,8 +1,9 @@
 """可插拔领域技能加载器：自动发现 skills/*/SKILL.md 并在主控需要时按需注入完整规程与脚本路径。"""
 from __future__ import annotations
 
+import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ class SkillInfo:
     skill_dir: Path
     skill_md_path: Path
     scripts: list[str]
+    profile: dict[str, Any] = field(default_factory=dict)
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -60,6 +62,15 @@ class SkillRegistry:
                 if scripts_dir.is_dir()
                 else []
             )
+            profile_path = child / "skill_profile.json"
+            profile_data: dict[str, Any] = {}
+            if profile_path.is_file():
+                try:
+                    loaded_prof = json.loads(profile_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_prof, dict):
+                        profile_data = loaded_prof
+                except (OSError, ValueError):
+                    pass
             self._skills[child.name] = SkillInfo(
                 skill_id=child.name,
                 name=meta.get("name") or child.name,
@@ -67,6 +78,7 @@ class SkillRegistry:
                 skill_dir=child.resolve(),
                 skill_md_path=md_file.resolve(),
                 scripts=scripts,
+                profile=profile_data,
             )
 
     def build_catalog_prompt(self) -> str:
@@ -77,6 +89,44 @@ class SkillRegistry:
         for info in self._skills.values():
             lines.append(f"- `{info.skill_id}` ({info.name})：{info.description}")
         return "\n".join(lines)
+
+    def resolve_active_profile(self, active_skill_ids: list[str] | set[str] | None) -> dict[str, Any]:
+        """
+        按当前会话已激活的技能 ID 列表动态合并领域专属配置（`skill_profile.json`）：
+        - 未激活特定领域技能时返回空字典，确保薄内核保持 100% 领域无关；
+        - 激活技能后按顺序叠加该技能的子代理角色指令（`role_prompts`）与质检辅助快照（`inspector_briefing_files`）。
+        """
+        role_prompts: dict[str, str] = {}
+        briefing_files: list[dict[str, Any]] = []
+        for sid in active_skill_ids or ():
+            info = self._skills.get(str(sid).strip())
+            if info is None or not info.profile:
+                continue
+            rp = info.profile.get("role_prompts")
+            if isinstance(rp, dict):
+                for r_name, r_text in rp.items():
+                    if isinstance(r_name, str) and isinstance(r_text, str) and r_text.strip():
+                        role_prompts[r_name] = r_text.strip()
+            bf = info.profile.get("inspector_briefing_files")
+            if isinstance(bf, list):
+                for item in bf:
+                    if isinstance(item, dict) and isinstance(item.get("path"), str):
+                        briefing_files.append(item)
+        return {
+            "role_prompts": role_prompts,
+            "inspector_briefing_files": briefing_files,
+        }
+
+    def all_protected_workspace_paths(self) -> set[str]:
+        """汇总所有已安装技能声明的工作区受保护路径（如防伪造准入证书与指纹库），交由 WorkspaceFS 物理拦截手工覆写。"""
+        protected: set[str] = set()
+        for info in self._skills.values():
+            raw_list = info.profile.get("protected_workspace_paths")
+            if isinstance(raw_list, list):
+                for p in raw_list:
+                    if isinstance(p, str) and p.strip():
+                        protected.add(p.strip().replace("\\", "/").lstrip("/"))
+        return protected
 
     def load_skill_detail(self, skill_id: str) -> dict[str, Any]:
         """按 ID 读取指定技能包的完整 SKILL.md 正文、预设目录与可执行脚本绝对路径。"""

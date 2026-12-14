@@ -26,23 +26,21 @@ REASONING_SUBAGENT_ROLES = {"inspector", "reviewer"}
 ROLE_PROMPTS = {
     "researcher": (
         "你是专注客观证据提炼的调研子代理。优先通过 `search_text`、`read_parsed_pages`（支持按页码直读）或查阅 `toc.md` 定位原文，"
-        "所有提炼出的要求、标准、金额、工期、工程量必须附上准确来源定位（如 `[招标文件正文.pdf P5]`），严禁主观臆测。"
+        "所有提炼出的要求、指标、数据、约束条款必须附上准确来源定位（如 `[参考资料.pdf P5]`），严禁主观臆测。"
     ),
     "author": (
-        "你是高标准专业技术撰稿子代理。请严格对齐已注入的事实基线（`00-facts.md`）、全局约束清单（`01-requirements.md`）与规划大纲（`02-plan.md`），"
-        "采用“工况痛点/重难点定界 → 定量工艺参数与机械产能验算 → 现行国行地标强条验收控制表”的高密度专业结构撰写被分配的独占章节。"
-        "严禁堆砌超过 280 字不分段的大段散文墙，严禁用“按规范要求/合理安排/高度重视/事前事中事后”等万能套话糊弄关键技术指标，"
-        "严禁引用已废止旧标准（如禁用 JGJ 46-2005，须用现行 JGJ/T 46-2024 与 GB 55XXX 通用规范），严禁出现 TODO、XXX、待补充等占位词。"
+        "你是高标准专业撰稿子代理。请严格对齐已注入的事实基线（`00-facts.md`）、全局约束清单（`01-requirements.md`）与规划大纲（`02-plan.md`），"
+        "采用结构清晰、论据定量、步骤可执行、表格规范的高信息密度风格撰写被分配的独占文件。"
+        "严禁堆砌大段不分段的空洞套话散文墙，严禁用模糊措辞替代明确指标与依据，严禁残留 TODO、XXX、待补充等占位词。"
     ),
     "reviewer": (
         "你是独立挑刺审查子代理（Verifier）。你未参与初稿撰写，请保持严苛客观视角，逐条对照 `00-facts.md`、`01-requirements.md` 与 `02-plan.md`"
-        "核查各章草稿是否存在漏响应评分点、前后工期/金额/工程量口径矛盾或空洞套话，输出具体文件、位置与修复建议。"
+        "核查各部分产出是否存在漏项、跨文件数据口径矛盾或空洞套话，输出具体文件、位置与修复建议。"
     ),
     "inspector": (
-        "你是独立首席评标质检官（QA Inspector）。你完全独立于撰稿团队，负责以严苛的智能辅助评标算法与资深评审专家双重标准，"
-        "结合确定性雷达扫描数据对全套章节草稿进行逐章穿透式审查：逐点核销招标文件法定评分项（`R-01~Rn`）、执行五维量化打分，并出具适配“评定分离”的优缺点定性意见。"
-        "凡发现漏项跳号、大段散文墙、公网套话或跨项目雷同、“按规范”模糊词、引用废止标准、缺少定量产能闭合验算或跨章工期数据打架，必须据实扣分并开具精确到文件与行号的强制返工处方；"
-        "未达到高分准入标准前绝不放行。"
+        "你是独立首席质量质检官（QA Inspector）。你完全独立于撰稿团队，负责结合确定性校验快照与目标评审标准对全套产出执行穿透式量化审查："
+        "凡发现漏项跳号、空洞套话、依据缺失、逻辑断层或跨文件数据冲突，必须据实扣分并开具精确到文件与行号的强制返工处方；"
+        "未达到准入标准前绝不放行。"
     ),
 }
 
@@ -69,10 +67,14 @@ def _wrap_sub_tool(workspace_dir: Path, fn: Callable[..., Any]) -> Callable[...,
     return _wrapped
 
 
-def _build_shared_briefing(workspace_dir: Path, role: str) -> str:
+def _build_shared_briefing(
+    workspace_dir: Path,
+    role: str,
+    inspector_briefing_files: list[dict[str, Any]] | None = None,
+) -> str:
     """
     在子代理启动时自动注入精简的工作区冻结底座摘要，省去每个子代理前 3~4 轮重复探路读取开销，
-    同时确保所有并行撰稿子代理对项目名称、工期、造价等核心口径 100% 一致。
+    同时确保所有并行撰稿子代理对核心事实、指标与规划口径 100% 一致。
     """
     sections: list[str] = []
 
@@ -97,7 +99,7 @@ def _build_shared_briefing(workspace_dir: Path, role: str) -> str:
     else:
         # 自动注入事实基线、需求约束与全局规划，消除并行撰稿与质检子代理的口径漂移。
         for fname, label in (
-            ("00-facts.md", "唯一事实与工程量数据基线"),
+            ("00-facts.md", "唯一事实与核心数据基线"),
             ("01-requirements.md", "全局目标与约束底座"),
             ("02-plan.md", "全局目录与规划底座"),
         ):
@@ -108,16 +110,19 @@ def _build_shared_briefing(workspace_dir: Path, role: str) -> str:
                     clipped = content[:8500] + ("\n...[后文可调用 read_lines 继续查阅]" if len(content) > 8500 else "")
                     sections.append(f"【{label} (`{fname}`)】\n{clipped}")
 
-        # 对审查/质检角色自动附带最新的确定性雷达体检快照，辅助精准定位套话、散文墙与规范缺口。
-        if role in ("inspector", "reviewer"):
-            radar_fp = workspace_dir / ".workspace" / "qingtian_radar.json"
-            if radar_fp.is_file():
-                radar_raw = radar_fp.read_text(encoding="utf-8", errors="replace").strip()
-                if radar_raw:
-                    sections.append(
-                        "【确定性青天雷达扫描快照 (`.workspace/qingtian_radar.json`)】\n"
-                        + radar_raw[:9000]
-                    )
+        # 对审查/质检角色：仅按当前已激活技能包声明的 `inspector_briefing_files` 动态注入校验快照，内核不硬编码特定行业文件名。
+        if role in ("inspector", "reviewer") and inspector_briefing_files:
+            for item in inspector_briefing_files:
+                rel_p = str(item.get("path") or "").strip()
+                if not rel_p:
+                    continue
+                snap_fp = (workspace_dir / rel_p).resolve()
+                if snap_fp.is_file() and snap_fp.is_relative_to(workspace_dir.resolve()):
+                    snap_raw = snap_fp.read_text(encoding="utf-8", errors="replace").strip()
+                    if snap_raw:
+                        cap = max(1000, int(item.get("max_chars") or 9000))
+                        lbl = str(item.get("label") or f"确定性校验快照 (`{rel_p}`)")
+                        sections.append(f"【{lbl}】\n{snap_raw[:cap]}")
 
     return "\n\n".join(sections)
 
@@ -138,6 +143,8 @@ class SubAgentPoolTool:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         reasoning_model_builder: Callable[[], Any] | None = None,
         vision_config: dict[str, Any] | None = None,
+        skill_profile_resolver: Callable[[], dict[str, Any]] | None = None,
+        protected_paths: set[str] | None = None,
     ):
         self.workspace_dir = workspace_dir.resolve()
         self.source_dir = source_dir.resolve()
@@ -146,6 +153,8 @@ class SubAgentPoolTool:
         self.vision_config = dict(vision_config or {})
         self.on_workspace_changed = on_workspace_changed
         self.on_event = on_event
+        self.skill_profile_resolver = skill_profile_resolver
+        self.protected_paths = set(protected_paths or ())
 
     def _select_model_for_role(self, role: str) -> Any:
         """根据子代理角色职责选择快写模型或慢思考严审推理模型。"""
@@ -185,6 +194,7 @@ class SubAgentPoolTool:
                 source_dir=self.source_dir,
                 on_workspace_changed=self.on_workspace_changed,
                 allowed_write_file=output_file,
+                protected_paths=self.protected_paths,
             )
             tk = Toolkit()
             tk.register_tool_function(_wrap_sub_tool(self.workspace_dir, scoped_fs.scan_directory))
@@ -207,10 +217,17 @@ class SubAgentPoolTool:
                 tk.register_tool_function(_wrap_sub_tool(self.workspace_dir, scoped_fs.write_workspace_file))
                 tk.register_tool_function(_wrap_sub_tool(self.workspace_dir, scoped_fs.edit_workspace_file))
 
-            sys_prompt = ROLE_PROMPTS.get(role, ROLE_PROMPTS["researcher"])
+            active_prof = self.skill_profile_resolver() if self.skill_profile_resolver is not None else {}
+            role_overrides = active_prof.get("role_prompts") if isinstance(active_prof, dict) else None
+            effective_roles = {**ROLE_PROMPTS, **(role_overrides if isinstance(role_overrides, dict) else {})}
+            sys_prompt = effective_roles.get(role, ROLE_PROMPTS["researcher"])
             if custom_role_prompt:
                 sys_prompt += "\n\n【领域专项角色规程】\n" + custom_role_prompt
-            briefing = _build_shared_briefing(self.workspace_dir, role)
+            briefing = _build_shared_briefing(
+                self.workspace_dir,
+                role,
+                inspector_briefing_files=(active_prof.get("inspector_briefing_files") if isinstance(active_prof, dict) else None),
+            )
             if briefing:
                 sys_prompt += "\n\n" + briefing
             if output_file:
@@ -302,7 +319,7 @@ class SubAgentPoolTool:
         并发启动 1~8 个拥有独立上下文记忆的子代理（用于多份文档并行提炼、多章节并行写稿或独立挑刺审查）。
         每个 `tasks` 元素包含：`id`、`title`、`prompt`、可选 `role` ('researcher'|'author'|'reviewer'|'inspector')、
         可选 `role_prompt`（由具体 Skill 注入的专项评审/撰稿人设规程）、
-        可选 `output_file`（如 'drafts/01-overview.md' 或 '03-qingtian-review.md'，不同子任务的 output_file 必须互不相同）。
+        可选 `output_file`（如 'drafts/01-overview.md' 或 '03-quality-review.md'，不同子任务的 output_file 必须互不相同）。
         """
         if not tasks or len(tasks) > 8:
             raise ValueError("单次 `run_subagents` 请传入 1 至 8 个独立子任务")

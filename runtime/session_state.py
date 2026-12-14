@@ -93,19 +93,113 @@ async def reconcile_interrupted_tools(memory: InMemoryMemory) -> int:
     return len(pending_uses)
 
 
+def _is_real_user_msg(msg: Msg) -> bool:
+    """判断消息是否为真实用户输入（排除多模态图像提升产生的 `<system-info>` 伪用户消息）。"""
+    if msg.role != "user":
+        return False
+    if isinstance(msg.content, str):
+        txt = msg.content
+    else:
+        txt = msg.get_text_content() or ""
+    return not txt.startswith("<system-info>The following are the image contents")
+
+
+def prune_historical_thinking_blocks(messages: list[Msg]) -> int:
+    """
+    剥离历史已完成用户回合（最后一条真实 `user` 消息之前）中遗留的 `thinking` 慢思考块：
+    - 按 DeepSeek / R1 多轮规范，已完成旧回合的 `reasoning_content` 绝不跨回合回传模型；
+    - 及时清理可防止数万字无效历史思考链长期淤积在 `InMemoryMemory` 与 `checkpoint.json` 中虚占上下文阈值；
+    - 当前正在执行的回合（`idx > last_real_user_idx`）内的 `thinking` 块 100% 原样保留，确保多步工具调用与中断续跑零报错。
+    """
+    last_real_user_idx = -1
+    for idx, m in enumerate(messages):
+        if _is_real_user_msg(m):
+            last_real_user_idx = idx
+
+    if last_real_user_idx <= 0:
+        return 0
+
+    pruned_count = 0
+    for idx in range(last_real_user_idx):
+        msg = messages[idx]
+        if not isinstance(msg.content, list):
+            continue
+        has_thinking = any(isinstance(b, dict) and b.get("type") == "thinking" for b in msg.content)
+        if not has_thinking:
+            continue
+        kept = [b for b in msg.content if not (isinstance(b, dict) and b.get("type") == "thinking")]
+        pruned_count += len(msg.content) - len(kept)
+        msg.content = kept if kept else [{"type": "text", "text": ""}]
+    return pruned_count
+
+
+def _fold_value_recursive(
+    val: Any,
+    tool_name: str,
+    target_path_hint: str | None,
+    field_threshold: int = 360,
+    depth: int = 0,
+) -> tuple[Any, bool]:
+    """递归折叠工具入参字典/列表中的超大字符串字段，严格维持原 JSON 键名与数据类型合法。"""
+    if isinstance(val, str):
+        if len(val) <= field_threshold:
+            return val, False
+        loc_note = f"，最新内容已落盘 `{target_path_hint}`，可调 read_lines 查阅" if target_path_hint else ""
+        preview = val[:120].replace("\n", " ")
+        folded = f"[历史工具 `{tool_name}` 大参数已折叠（原长 {len(val)} 字符{loc_note}）] 摘要: {preview}..."
+        return folded, True
+
+    if depth >= 3:
+        return val, False
+
+    if isinstance(val, dict):
+        local_hint = (
+            str(val.get("path") or val.get("output_file") or "")
+            or target_path_hint
+            or None
+        )
+        new_dict: dict[str, Any] = {}
+        changed = False
+        for k, v in val.items():
+            # 路径、角色、ID、脚本路径等关键定位元数据永不折叠
+            if k in ("path", "script_path", "output_file", "id", "role", "skill_id", "kind", "scope"):
+                new_dict[k] = v
+                continue
+            nv, c = _fold_value_recursive(v, tool_name, local_hint, field_threshold, depth + 1)
+            new_dict[k] = nv
+            changed = changed or c
+        return (new_dict if changed else val), changed
+
+    if isinstance(val, list):
+        new_list: list[Any] = []
+        changed = False
+        for item in val:
+            ni, c = _fold_value_recursive(item, tool_name, target_path_hint, field_threshold, depth + 1)
+            new_list.append(ni)
+            changed = changed or c
+        return (new_list if changed else val), changed
+
+    return val, False
+
+
 async def compact_memory_if_needed(
     memory: InMemoryMemory,
     trigger_chars: int = MEMORY_COMPACT_TRIGGER_CHARS,
     keep_recent_messages: int = 10,
+    mounted_skills: set[str] | list[str] | None = None,
 ) -> bool:
     """
-    确定性零损耗上下文窗口瘦身：当累计记忆字符数超过阈值时，保留最近 `keep_recent_messages` 条消息不动，
-    仅将更早轮次中体积庞大的 `tool_result` 正文折叠为精简摘要，严格保持 `tool_use` 与 `tool_result` ID 配对合法。
-    无需额外调用大模型生成摘要，杜绝结构化摘要校验失败风险。
+    确定性零损耗上下文窗口瘦身：
+    1. 先无损剥离历史已完成用户回合中不再回传的 `thinking` 思考链块，避免虚占字符预算；
+    2. 当累计记忆字符数仍超过阈值时，保留最近 `keep_recent_messages` 条消息 100% 不动，
+       对更早轮次同时折叠超大 `tool_result` 输出与超大 `tool_use.input` 入参（如 `write_workspace_file` 整章正文、
+       `edit_workspace_file` 替换长段、`run_python` 内联长脚本），严格保持 `tool_use` / `tool_result` ID 配对与入参 Schema 合法；
+    3. 对已在系统提示词（System Prompt）常驻挂载的技能，折叠旧轮次重复的 `load_skill_detail` 长说明（仅保留脚本路径速查）。
     """
     messages = await memory.get_memory()
+    pruned_thinking = prune_historical_thinking_blocks(messages)
     if len(messages) <= keep_recent_messages:
-        return False
+        return pruned_thinking > 0
 
     def _msg_chars(m: Msg) -> int:
         if isinstance(m.content, str):
@@ -114,10 +208,11 @@ async def compact_memory_if_needed(
 
     total_chars = sum(_msg_chars(m) for m in messages)
     if total_chars <= trigger_chars:
-        return False
+        return pruned_thinking > 0
 
+    mounted_set = set(mounted_skills or ())
     cutoff = len(messages) - keep_recent_messages
-    compacted_any = False
+    compacted_any = pruned_thinking > 0
 
     for idx in range(cutoff):
         msg = messages[idx]
@@ -126,16 +221,51 @@ async def compact_memory_if_needed(
         new_blocks = []
         changed_this_msg = False
         for block in msg.content:
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                # 永不折叠已加载的领域技能规程（含后续阶段必需的编译/绘图/体检脚本路径）
-                if block.get("name") == "load_skill_detail":
-                    new_blocks.append(block)
-                    continue
+            if not isinstance(block, dict):
+                new_blocks.append(block)
+                continue
+
+            btype = block.get("type")
+            if btype == "tool_use":
+                t_name = str(block.get("name") or "")
+                raw_inp = block.get("input")
+                if isinstance(raw_inp, dict):
+                    inp_str = json.dumps(raw_inp, ensure_ascii=False)
+                    if len(inp_str) > 700:
+                        folded_inp, did_fold = _fold_value_recursive(raw_inp, t_name, None)
+                        if did_fold:
+                            new_blocks.append({**block, "input": folded_inp})
+                            changed_this_msg = True
+                            compacted_any = True
+                            continue
+                new_blocks.append(block)
+                continue
+
+            if btype == "tool_result":
+                t_name = str(block.get("name") or "")
                 raw_out = block.get("output")
                 out_str = json.dumps(raw_out, ensure_ascii=False) if not isinstance(raw_out, str) else raw_out
+                if t_name == "load_skill_detail":
+                    # 若该技能尚未常驻挂载到本轮 System Prompt，绝不折叠以防当轮失忆；若已常驻挂载则折叠重复正文、保留脚本字典
+                    already_mounted = bool(mounted_set) and any(f'"skill_id": "{sid}"' in out_str or sid in out_str[:300] for sid in mounted_set)
+                    if not already_mounted or len(out_str) <= 1200:
+                        new_blocks.append(block)
+                        continue
+                    short_skill_note = (
+                        f"[技能规程已常驻挂载于当前 System Prompt 中，历史重复加载回执已折叠（原长 {len(out_str)} 字符）] "
+                        f"头部摘要: {out_str[:420]}..."
+                    )
+                    new_blocks.append({
+                        **block,
+                        "output": [{"type": "text", "text": short_skill_note}],
+                    })
+                    changed_this_msg = True
+                    compacted_any = True
+                    continue
+
                 if len(out_str) > 900:
                     short_note = (
-                        f"[历史工具 `{block.get('name', '')}` 输出已折叠释放上下文（原长 {len(out_str)} 字符）；"
+                        f"[历史工具 `{t_name}` 输出已折叠释放上下文（原长 {len(out_str)} 字符）；"
                         f"工作区文件仍在磁盘可随时重读] 摘要预览: {out_str[:320]}..."
                     )
                     new_blocks.append({
@@ -145,6 +275,7 @@ async def compact_memory_if_needed(
                     changed_this_msg = True
                     compacted_any = True
                     continue
+
             new_blocks.append(block)
         if changed_this_msg:
             msg.content = new_blocks
@@ -199,7 +330,17 @@ class SessionStateManager:
         loaded_skills: list[str],
         cognitive_steps: list[dict[str, str]],
     ) -> None:
-        """先备份上一版有效检查点，再通过临时文件原子替换写入最新会话记忆与五步进度。"""
+        """先剥离已完成旧回合冗余思考链，备份上一版有效检查点，再通过临时文件原子替换写入最新会话记忆与五步进度。"""
+        # 同步清理 memory.content（AgentScope 内部为 (Msg, marks) 元组列表）中已完成历史用户回合的 thinking 块，防止 checkpoint.json 跨轮无限膨胀
+        raw_entries = getattr(memory, "content", None)
+        if isinstance(raw_entries, list):
+            unwrapped = [
+                (entry[0] if isinstance(entry, tuple) and entry else entry)
+                for entry in raw_entries
+            ]
+            msg_list = [m for m in unwrapped if isinstance(m, Msg)]
+            prune_historical_thinking_blocks(msg_list)
+
         payload = {
             "version": 1,
             "source_directory": source_directory,

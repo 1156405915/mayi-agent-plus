@@ -129,7 +129,7 @@ class DocumentIngestTool:
             if direct.is_file() and direct.is_relative_to(base):
                 return direct
 
-        # 支持仅传文件名（如 "标准横断面图@A3.pdf"）在深层嵌套图纸目录中精准寻址
+        # 支持仅传文件名（如 "系统架构总图@A3.pdf"）在深层嵌套图纸目录中精准寻址
         target_name = Path(cleaned).name.lower()
         matches: list[Path] = []
         for root_s, dirs, files in os.walk(self.source_dir):
@@ -153,14 +153,14 @@ class DocumentIngestTool:
         save_asset_as: str | None = None,
     ) -> dict[str, Any]:
         """
-        调用多模态视觉大模型（默认 `qwen3-vl-plus`）高倍渲染精读 CAD 施工蓝图（如 `@A3.pdf` 横断面、路面结构、沟槽支护、交口竖向图）或盖红章扫描补疑页：
-        - 提取图签、空间结构层厚度与材料配比、引出线尺寸及扫描表格，原地更新 `.workspace/parsed/*/full.md`，并自动与 Excel 清单交叉核验防读数幻觉；
-        - 可选传入 `crop_region=[x0, y0, x1, y1]`（0.0~1.0 归一化坐标）局部放大节点大样，或传 `save_asset_as="assets/xxx.png"` 裁剪净化入标（暗标自动转纯黑白灰阶）；
+        调用多模态视觉大模型（默认 `qwen3-vl-plus`）高倍渲染精读高密度矢量图纸（如 `@A3.pdf` 工程图纸、架构图）或印章扫描文档页：
+        - 提取图签、空间结构参数、引出线尺寸及扫描表格，原地更新 `.workspace/parsed/*/full.md`，并自动与已解析表格交叉核验防读数幻觉；
+        - 可选传入 `crop_region=[x0, y0, x1, y1]`（0.0~1.0 归一化坐标）局部放大细部节点，或传 `save_asset_as="assets/xxx.png"` 裁剪净化保存配图；
         - 若未填写视觉 API Key 或断网，自动无感回退本地 RapidOCR 离线兜底。
         """
         resolved = self._resolve_blueprint_target(doc_path)
         if self.on_progress_event:
-            self.on_progress_event(f"正在高倍精读施工蓝图/扫描页：{resolved.name} (P{page_number})")
+            self.on_progress_event(f"正在高倍精读图纸/扫描页：{resolved.name} (P{page_number})")
 
         res = inspect_blueprint_page(
             source_file=resolved,

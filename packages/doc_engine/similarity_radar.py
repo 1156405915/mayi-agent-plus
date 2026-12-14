@@ -29,6 +29,8 @@ from typing import Any
 
 from PIL import Image
 
+from .file_concurrency import atomic_write_text, exclusive_file_lock
+
 # ---------------------------------------------------------------------------
 # 1. 法定公共语料白名单、冷启动公网烂大街模板库与“同错现象”词典
 # ---------------------------------------------------------------------------
@@ -474,18 +476,40 @@ def hamming_distance_hex64(h1: str, h2: str) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _project_shard_path(vault_dir: Path, project_key: str) -> Path:
+    """按 `project_key` 生成一项目一文件的独立分片路径（`bid-vault/projects/<slug>_<hash>.json`），避免单大文件并发冲突。"""
+    safe_slug = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]+", "_", project_key).strip("_")[:48] or "project"
+    digest = hashlib.sha256(project_key.encode("utf-8")).hexdigest()[:12]
+    return vault_dir / "projects" / f"{safe_slug}_{digest}.json"
+
+
 def load_bid_vault(vault_dir: Path) -> dict[str, Any]:
-    """加载 `bid-vault/index.json`；若不存在（0历史标书冷启动状态）则返回空结构。"""
+    """
+    加载 `bid-vault` 历史项目指纹库：
+    - 兼容读取旧版/汇总 `index.json`；
+    - 自动叠加 `bid-vault/projects/*.json` 分片目录（一项目一文件权威源），若不存在任何记录则返回空结构。
+    """
+    projects: dict[str, Any] = {}
     idx_file = vault_dir / "index.json"
-    if not idx_file.is_file():
-        return {"version": 2, "projects": {}}
-    try:
-        data = json.loads(idx_file.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("projects"), dict):
-            return data
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {"version": 2, "projects": {}}
+    if idx_file.is_file():
+        try:
+            data = json.loads(idx_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("projects"), dict):
+                projects.update(data["projects"])
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    shards_dir = vault_dir / "projects"
+    if shards_dir.is_dir():
+        for shard_fp in sorted(shards_dir.glob("*.json")):
+            try:
+                entry = json.loads(shard_fp.read_text(encoding="utf-8"))
+                if isinstance(entry, dict) and isinstance(entry.get("project_key"), str) and entry["project_key"]:
+                    projects[entry["project_key"]] = entry
+            except (OSError, json.JSONDecodeError):
+                continue
+
+    return {"version": 2, "projects": projects}
 
 
 def archive_project_to_vault(
@@ -501,7 +525,6 @@ def archive_project_to_vault(
     """
     target_vault = resolve_bid_vault_dir(workspace_dir=workspace_dir, explicit_vault_dir=vault_dir)
     target_vault.mkdir(parents=True, exist_ok=True)
-    vault_data = load_bid_vault(target_vault)
 
     identity = extract_project_identity(workspace_dir, fallback_title=title)
     pkey = identity["project_key"]
@@ -547,7 +570,7 @@ def archive_project_to_vault(
             except Exception:
                 continue
 
-    vault_data["projects"][pkey] = {
+    project_entry = {
         "project_key": pkey,
         "project_name": title.strip() or identity["project_name"],
         "project_code": identity["project_code"],
@@ -560,10 +583,17 @@ def archive_project_to_vault(
         "images": image_hashes,
     }
 
-    (target_vault / "index.json").write_text(
-        json.dumps(vault_data, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    # 1. 先以原子替换写入项目独占分片文件（无锁零争用，彻底消除跨会话并发 Lost Update）
+    shard_fp = _project_shard_path(target_vault, pkey)
+    atomic_write_text(shard_fp, json.dumps(project_entry, ensure_ascii=False, indent=2))
+
+    # 2. 在跨进程排他锁内重读合并全部分片并原子更新汇总 index.json，保持向后兼容
+    idx_path = target_vault / "index.json"
+    with exclusive_file_lock(idx_path):
+        vault_data = load_bid_vault(target_vault)
+        vault_data["projects"][pkey] = project_entry
+        atomic_write_text(idx_path, json.dumps(vault_data, ensure_ascii=False, indent=2))
+
     return {
         "vault_dir": str(target_vault),
         "archived_project_key": pkey,

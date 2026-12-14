@@ -20,6 +20,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
+from .file_concurrency import exclusive_file_lock, patch_parsed_markdown_pages
+
 PARSER_VERSION = "mayi-plus-parser-v2"
 MAX_FILE_BYTES = 120 * 1024 * 1024
 MAX_ZIP_ENTRIES = 6000
@@ -850,7 +852,9 @@ def ocr_pdf_page_range(
     doc_cache_dir = parsed_root / cache_dir_name
     md_path = doc_cache_dir / "full.md"
     if not md_path.is_file():
-        parse_single_file(resolved, parsed_root, source_base=source_base, enable_ocr=True)
+        with exclusive_file_lock(md_path):
+            if not md_path.is_file():
+                parse_single_file(resolved, parsed_root, source_base=source_base, enable_ocr=True)
 
     with _PDFIUM_LOCK:
         doc = pdfium.PdfDocument(data)
@@ -874,24 +878,22 @@ def ocr_pdf_page_range(
         finally:
             doc.close()
 
-    md_text = md_path.read_text(encoding="utf-8")
     images_dir = doc_cache_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
     recognized_pages: dict[int, str] = {}
+    page_replacements: dict[int, str] = {}
 
+    # 耗时的图像 OCR 在文件锁外并行执行；识别完成后再进排他锁重读最新 full.md 原子合并页槽，防止并发子代理互相覆盖。
     for pno, pil_img in rendered_list:
         lines = _ocr_pil_image(pil_img)
         txt = "\n".join(lines).strip() or "[空白页]"
         pil_img.save(images_dir / f"page-{pno:04d}.png", format="PNG")
         recognized_pages[pno] = txt
-        pattern = re.compile(
-            rf"(<!-- page: {pno} -->\n).*?(?=\n\n<!-- page: \d+ -->|\Z)",
-            flags=re.DOTALL,
+        page_replacements[pno] = (
+            f"<!-- page: {pno} -->\n> [OCR识别页：第 {pno} 页，快照 `images/page-{pno:04d}.png`]\n{txt}"
         )
-        replacement = f"<!-- page: {pno} -->\n> [OCR识别页：第 {pno} 页，快照 `images/page-{pno:04d}.png`]\n{txt}"
-        md_text = pattern.sub(lambda _m, rep=replacement: rep, md_text, count=1)
 
-    md_path.write_text(md_text, encoding="utf-8")
+    patch_parsed_markdown_pages(md_path, page_replacements)
     return {
         "status": "ready",
         "source_path": rel_source,
@@ -1155,6 +1157,14 @@ def ingest_files(
         "documents": merged_docs,
     }
     manifest_path.write_text(json.dumps(manifest_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 标准化落盘完成后立即同步 SQLite FTS5 全文索引，后续多子代理并发 search_text 直接走毫秒级 BM25 检索。
+    try:
+        from .fts_index import sync_parsed_fts_index
+
+        sync_parsed_fts_index(workspace_dir)
+    except Exception:
+        pass
 
     # 返回给主控模型的摘要控制精简尺寸：当文档超过 40 份时，引导查看 `.workspace/parsed/INDEX.md` 全表，重点突出核心文档与异常项。
     preview_ready = [

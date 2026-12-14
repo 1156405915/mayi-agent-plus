@@ -54,7 +54,7 @@ CORE_SYSTEM_PROMPT = """你是 Mayi Agent Plus，一个面向任意复杂任务�
 
 1. **看全貌**：先读 `.workspace/parsed/INDEX.md` 掌握全部核心文档、页数规模及哪些长文档附带 `toc.md`；
 2. **定页码**：对百页长文档先读其 `toc.md`（章节页码导航）或用 `search_text(scope="parsed")` 定位关键词所在页；
-3. **精翻页与蓝图精读**：原生电子页直接调用 `read_parsed_pages(doc_path, start_page, end_page)` 毫秒级直读；对 `@A3.pdf` CAD 施工蓝图（标准横断面、路面/管基结构、交口竖向、支护剖面）或盖红章扫描补疑件，优先调用 `inspect_blueprint_vlm`（`qwen3-vl-plus` 多模态视觉精读并自动与清单核对）；普通长扫描文档可调 `ocr_pdf_pages` 批量补识。
+3. **精翻页与视觉高倍精读**：原生电子页直接调用 `read_parsed_pages(doc_path, start_page, end_page)` 毫秒级直读；对高密度矢量图纸、复杂架构图或印章扫描文档页，优先调用 `inspect_blueprint_vlm`（多模态视觉模型高倍精读并自动交叉核验）；普通长扫描文档可调 `ocr_pdf_pages` 批量补识。
 
 ## 三、真实性与技能加载准则
 
@@ -107,7 +107,7 @@ def _register_monitored_tool(
             }
         else:
             try:
-                # 同步阻塞型工具（run_python / OCR / 蓝图视觉 HTTP 等）卸载至工作线程执行：
+                # 同步阻塞型工具（run_python / OCR / 多模态视觉 HTTP 等）卸载至工作线程执行：
                 # 常驻守护模式下多个会话共享同一事件循环，若在循环线程内同步阻塞将冻结所有会话的流式输出与取消响应。
                 if inspect.iscoroutinefunction(fn):
                     value = await fn(*args, **kwargs)
@@ -237,7 +237,13 @@ async def run_orchestrator_turn(
         emit(evt)
 
     skill_registry = SkillRegistry(skills_root)
-    fs_tools = WorkspaceFS(workspace_dir, source_dir, on_workspace_changed=notify_ws_change)
+    protected_ws_paths = skill_registry.all_protected_workspace_paths()
+    fs_tools = WorkspaceFS(
+        workspace_dir,
+        source_dir,
+        on_workspace_changed=notify_ws_change,
+        protected_paths=protected_ws_paths,
+    )
     ingest_tool = DocumentIngestTool(
         workspace_dir,
         source_dir,
@@ -327,6 +333,8 @@ async def run_orchestrator_turn(
             vision_config=vision_cfg,
             on_workspace_changed=notify_ws_change,
             on_event=emit,
+            skill_profile_resolver=lambda: skill_registry.resolve_active_profile(loaded_skills),
+            protected_paths=protected_ws_paths,
         )
 
         failure_tracker: dict[str, int] = {}
@@ -364,10 +372,12 @@ async def run_orchestrator_turn(
             )
 
         sys_prompt = CORE_SYSTEM_PROMPT + "\n\n" + skill_registry.build_catalog_prompt()
+        mounted_skills_in_prompt: set[str] = set()
         # 跨轮次续跑时自动挂载此前已激活的技能说明书，防止模型在“继续”回合遗忘排版或脚本规程
         for sid in loaded_skills:
             detail = skill_registry.load_skill_detail(sid)
             if detail.get("status") == "ok":
+                mounted_skills_in_prompt.add(sid)
                 refs_text = "\n\n".join(
                     f"### 参考附件 `{rname}`\n{rbody}"
                     for rname, rbody in (detail.get("references") or {}).items()
@@ -411,7 +421,7 @@ async def run_orchestrator_turn(
                     await agent.memory.add(Msg(role, content, role))
 
         async def _pre_reasoning_hook(_ag, _kw):
-            compacted = await compact_memory_if_needed(_ag.memory)
+            compacted = await compact_memory_if_needed(_ag.memory, mounted_skills=mounted_skills_in_prompt)
             if compacted:
                 emit({"type": "log", "event": "memory.compacted", "metadata": {}})
 

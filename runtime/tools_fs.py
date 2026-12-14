@@ -24,11 +24,13 @@ class WorkspaceFS:
         source_dir: Path | None = None,
         on_workspace_changed: Callable[[str], None] | None = None,
         allowed_write_file: str | None = None,
+        protected_paths: set[str] | None = None,
     ):
         self.workspace_dir = workspace_dir.resolve()
         self.source_dir = source_dir.resolve() if source_dir else self.workspace_dir
         self.on_workspace_changed = on_workspace_changed
         self.allowed_write_file = allowed_write_file.replace("\\", "/").lstrip("/") if allowed_write_file else None
+        self.protected_paths = set(protected_paths or ())
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
 
     def _resolve_read_path(self, raw_path: str) -> Path:
@@ -58,14 +60,18 @@ class WorkspaceFS:
         norm = rel_path.strip().replace("\\", "/").lstrip("/")
         if not norm or norm.startswith("..") or "/../" in f"/{norm}/":
             raise PermissionError(f"非法的工作区相对路径: {rel_path}")
-        # 保护解析缓存、会话检查点及质检准入证不被模型通过普通写文件工具手工篡改伪造。
+        # 保护解析缓存、会话检查点以及各领域技能声明的准入证书/指纹库目录不被模型通过普通写工具手工篡改伪造。
+        is_skill_protected = any(
+            norm == p or (p.endswith("/") and norm.startswith(p)) for p in self.protected_paths
+        )
         if (
             norm.startswith(".workspace/parsed/")
             or norm.startswith(".workspace/.state/")
-            or norm.startswith(".workspace/bid_vault/")
-            or norm == ".workspace/qingtian_certificate.json"
+            or (norm.startswith(".workspace/") and norm.endswith("_certificate.json"))
+            or (norm.startswith(".workspace/") and "_vault/" in norm)
+            or is_skill_protected
         ):
-            raise PermissionError("系统受控缓存、历史标书指纹库与质检准入证文件由专用引擎维护，禁止手工覆盖")
+            raise PermissionError("系统受控缓存、领域指纹库与质检准入证文件由专用引擎维护，禁止手工覆盖")
         if self.allowed_write_file is not None and norm != self.allowed_write_file:
             raise PermissionError(f"当前子任务仅被授权写入 `{self.allowed_write_file}`，拒绝写入 `{norm}`")
 
@@ -146,35 +152,45 @@ class WorkspaceFS:
         if not q:
             raise ValueError("搜索关键词 query 不能为空")
 
+        # parsed 作用域直接走 SQLite FTS5 增量倒排索引（BM25 + IDF + 跨文档多样性均衡），零重复扫盘、零后排漏检。
         if scope == "parsed":
-            search_root = self.workspace_dir / ".workspace" / "parsed"
-        elif scope == "workspace":
-            search_root = self.workspace_dir
-        else:
-            search_root = self.source_dir
+            from packages.doc_engine.fts_index import search_parsed_fts
 
+            return search_parsed_fts(
+                workspace_dir=self.workspace_dir,
+                query=q,
+                path_filter=path_filter,
+                max_hits=max_hits,
+            )
+
+        from packages.doc_engine.fts_index import rank_and_diversify_hits
+
+        search_root = self.workspace_dir if scope == "workspace" else self.source_dir
         if not search_root.exists():
-            return {"query": q, "scope": scope, "hit_count": 0, "hits": [], "note": "目标目录尚无文件，若需检索办公文档请先调用 ingest_documents"}
+            return {"query": q, "scope": scope, "hit_count": 0, "hits": [], "note": "目标目录尚无文件"}
 
         terms = [t for t in re.split(r"\s+", q) if t]
+        is_regex = False
         try:
-            pattern = re.compile("|".join(re.escape(t) for t in terms), re.IGNORECASE) if len(terms) > 1 else re.compile(q, re.IGNORECASE)
+            if len(terms) > 1:
+                pattern = re.compile("|".join(re.escape(t) for t in terms), re.IGNORECASE)
+            else:
+                pattern = re.compile(q, re.IGNORECASE)
+                is_regex = bool(re.search(r"[\\^$.*+?()\[\]{}]", q))
         except re.error:
             pattern = re.compile(re.escape(q), re.IGNORECASE)
 
         page_re = re.compile(r"<!--\s*page:\s*(\d+)\s*-->")
         source_banner_re = re.compile(r"<!--\s*source:\s*([^|]+?)\s*\|")
-        hits: list[dict[str, Any]] = []
+        raw_candidates: list[dict[str, Any]] = []
         pf_lower = path_filter.strip().lower()
+        scanned_docs = 0
 
         for root_str, dirs, files in os.walk(search_root):
-            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
+            dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and d != ".state"]
             for fname in sorted(files):
                 fpath = Path(root_str) / fname
-                if scope == "parsed":
-                    if fpath.suffix.lower() != ".md" or fname == "toc.md":
-                        continue
-                elif fpath.suffix.lower() not in TEXT_EXTENSIONS:
+                if fpath.suffix.lower() not in TEXT_EXTENSIONS:
                     continue
                 rel_to_ws = (
                     fpath.resolve().relative_to(self.workspace_dir).as_posix()
@@ -188,8 +204,10 @@ class WorkspaceFS:
                 except OSError:
                     continue
 
+                scanned_docs += 1
                 current_page: int | None = None
                 origin_doc: str | None = None
+                file_hits: list[dict[str, Any]] = []
                 for idx, line in enumerate(lines, start=1):
                     if idx <= 3:
                         sm = source_banner_re.search(line)
@@ -204,24 +222,32 @@ class WorkspaceFS:
                         continue
                     if pattern.search(line):
                         matched_count = sum(1 for t in terms if t.lower() in line.lower())
-                        hits.append({
+                        file_hits.append({
                             "file": rel_to_ws,
                             "origin_source": origin_doc,
                             "page": current_page,
                             "line": idx,
-                            "matched_terms": matched_count,
-                            "snippet": line.strip()[:300],
+                            "_raw_line": line.strip(),
+                            "_bm25_bonus": float(matched_count),
                         })
-                        if len(hits) >= max(200, max_hits * 3):
-                            break
+                # 仅在单文件内部超长时按本文件匹配度保留前 80 条，绝不因前排大文件截断后续文件的扫描！
+                if len(file_hits) > 80:
+                    file_hits.sort(key=lambda h: (-h["_bm25_bonus"], h["line"]))
+                    file_hits = file_hits[:80]
+                raw_candidates.extend(file_hits)
 
-        hits.sort(key=lambda h: (-h["matched_terms"], h["file"], h["line"]))
-        selected = hits[: max(1, min(int(max_hits), 120))]
+        selected = rank_and_diversify_hits(
+            raw_candidates,
+            terms=[] if is_regex else terms,
+            max_hits=max_hits,
+            total_docs=max(1, scanned_docs),
+        )
         return {
             "query": q,
             "scope": scope,
             "hit_count": len(selected),
-            "total_candidates": len(hits),
+            "total_candidates": len(raw_candidates),
+            "matched_documents": len({h["file"] for h in raw_candidates}),
             "hits": selected,
         }
 
@@ -253,7 +279,7 @@ class WorkspaceFS:
     def read_parsed_pages(self, doc_path: str, start_page: int = 1, end_page: int = 5) -> dict[str, Any]:
         """
         按物理页码或工作表编号 `[start_page, end_page]`（单次最多连续 15 页）直接读取已标准化文档的对应页面内容。
-        `doc_path` 既可传 `.workspace/parsed/<目录>/full.md`，也可直接传原始相对路径（如 `'招标文件正文.pdf'`，自动通过 `manifest.json` 映射）。
+        `doc_path` 既可传 `.workspace/parsed/<目录>/full.md`，也可直接传原始相对路径（如 `'核心参考文档.pdf'`，自动通过 `manifest.json` 映射）。
         搭配 `toc.md` 或 `search_text` 返回的页码使用，无需手工换算行号即可毫秒级精准翻页。
         """
         import json

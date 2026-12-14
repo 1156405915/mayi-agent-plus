@@ -22,6 +22,7 @@ from typing import Any, Callable
 import httpx
 from PIL import Image, ImageOps, PngImagePlugin
 
+from .file_concurrency import atomic_write_text, exclusive_file_lock, patch_parsed_markdown_pages
 from .parser import (
     _PDFIUM_LOCK,
     _ocr_pil_image,
@@ -341,19 +342,14 @@ def _update_parsed_full_md_page(
     doc_cache_dir = parsed_root / cache_dir_name
     md_path = doc_cache_dir / "full.md"
     if not md_path.is_file():
-        parse_single_file(resolved, parsed_root, source_base=source_base, enable_ocr=False)
+        with exclusive_file_lock(md_path):
+            if not md_path.is_file():
+                parse_single_file(resolved, parsed_root, source_base=source_base, enable_ocr=False)
     if not md_path.is_file():
         return None
 
-    md_text = md_path.read_text(encoding="utf-8", errors="replace")
-    pattern = re.compile(
-        rf"(<!-- page: {page_number} -->\n).*?(?=\n\n<!-- page: \d+ -->|\Z)",
-        flags=re.DOTALL,
-    )
     replacement = f"<!-- page: {page_number} -->\n> [{engine_label} 精读页：第 {page_number} 页]\n{markdown_content.strip()}"
-    if pattern.search(md_text):
-        updated = pattern.sub(lambda _m, rep=replacement: rep, md_text, count=1)
-        md_path.write_text(updated, encoding="utf-8")
+    patch_parsed_markdown_pages(md_path, {page_number: replacement})
     return f".workspace/parsed/{cache_dir_name}/full.md"
 
 
