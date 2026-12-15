@@ -94,6 +94,7 @@ export interface GatePrompt {
 
 export interface WorkspaceFileItem {
   path: string
+  fullPath?: string
   name: string
   ext: string
   bytes: number
@@ -153,5 +154,6 @@ export interface MayiDesktopApi {
   readWorkspaceFile(sessionId: string, relPath: string): Promise<string>
   saveWorkspaceFile(sessionId: string, relPath: string, content: string): Promise<void>
   openWorkspacePath(sessionId: string, relPath: string): Promise<void>
+  revealWorkspacePath(sessionId: string, relPath: string): Promise<void>
   onEvent(listener: (event: RendererEvent) => void): () => void
 }

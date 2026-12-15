@@ -207,6 +207,7 @@ export class LocalAppStore {
           const st = statSync(full)
           items.push({
             path: rel,
+            fullPath: full,
             name: entry.name,
             ext: extname(entry.name).toLowerCase(),
             bytes: st.size,

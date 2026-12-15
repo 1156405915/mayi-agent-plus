@@ -179,6 +179,16 @@ app.whenReady().then(() => {
       await shell.openPath(full)
     }
   })
+  ipcMain.handle('workspace:revealPath', async (_e, sessionId: string, relPath: string) => {
+    const session = store.getSession(sessionId)
+    const full = resolveSafeWorkspaceFile(session.workspaceDir, relPath)
+    // 调用系统资源管理器直接打开父目录并高亮选中该目标文件，方便用户复制、发送或上传投标系统。
+    if (existsSync(full)) {
+      shell.showItemInFolder(full)
+    } else if (existsSync(dirname(full))) {
+      await shell.openPath(dirname(full))
+    }
+  })
 
   mainWindow = createMainWindow()
   // 主窗口创建后立即后台静默预热常驻 Python 守护进程，消除用户首轮对话冷启动等待。

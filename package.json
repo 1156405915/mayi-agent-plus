@@ -1,6 +1,6 @@
 {
   "name": "mayi-agent-plus",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "蚂蚁通用智能体工作台（AgentScope 薄内核 + 离线感知标准化 + 可插拔 Skill）",
   "main": "./out/main/index.js",

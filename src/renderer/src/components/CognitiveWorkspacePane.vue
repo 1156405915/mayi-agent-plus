@@ -15,11 +15,17 @@ const emit = defineEmits<{
   (e: 'selectFile', relPath: string): void
   (e: 'saveFile', payload: { relPath: string; content: string }): void
   (e: 'openExternal', relPath: string): void
+  (e: 'revealInFolder', relPath: string): void
 }>()
 
 const editMode = ref(false)
 const editableText = ref('')
 const dirty = ref(false)
+const copiedPath = ref(false)
+
+const selectedFileItem = computed(
+  () => props.files.find((f) => f.path === props.selectedPath) || null
+)
 
 watch(
   () => [props.selectedPath, props.fileContent] as const,
@@ -36,6 +42,7 @@ watch(
   () => {
     dirty.value = false
     editMode.value = false
+    copiedPath.value = false
     editableText.value = props.fileContent
   }
 )
@@ -62,6 +69,23 @@ function saveChanges(): void {
   emit('saveFile', { relPath: props.selectedPath, content: editableText.value })
   dirty.value = false
   editMode.value = false
+}
+
+/**
+ * 将当前选中交付文件的本地完整绝对路径复制到剪贴板。
+ */
+async function copyFullPath(): Promise<void> {
+  const full = selectedFileItem.value?.fullPath
+  if (!full) return
+  try {
+    await navigator.clipboard.writeText(full)
+    copiedPath.value = true
+    setTimeout(() => {
+      copiedPath.value = false
+    }, 2000)
+  } catch {
+    // 忽略受限剪贴板异常
+  }
 }
 
 /**
@@ -121,7 +145,20 @@ function formatBytes(bytes: number): string {
           ]"
           @click="emit('selectFile', f.path)"
         >
-          <div>{{ f.isDeliverable ? '📦 ' : '📄 ' }}{{ f.path }}</div>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 4px">
+            <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+              {{ f.isDeliverable ? '📦 ' : '📄 ' }}{{ f.path }}
+            </span>
+            <button
+              v-if="f.isDeliverable"
+              class="btn"
+              title="打开文件所在文件夹并选中该文档"
+              style="padding: 1px 6px; font-size: 11px; flex-shrink: 0"
+              @click.stop="emit('revealInFolder', f.path)"
+            >
+              📁 位置
+            </button>
+          </div>
           <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px">
             {{ formatBytes(f.bytes) }}
           </div>
@@ -143,8 +180,11 @@ function formatBytes(bytes: number): string {
                 💾 保存修改
               </button>
             </template>
-            <button class="btn" @click="emit('openExternal', selectedPath)">
-              📂 外部应用打开
+            <button class="btn" title="在资源管理器中定位文件所在文件夹" @click="emit('revealInFolder', selectedPath)">
+              📁 打开所在位置
+            </button>
+            <button class="btn" title="调用本机 Word 或默认应用打开" @click="emit('openExternal', selectedPath)">
+              📝 外部应用打开
             </button>
           </div>
         </div>
@@ -158,14 +198,42 @@ function formatBytes(bytes: number): string {
 
         <div
           v-else-if="!isTextEditable"
-          style="margin: auto; text-align: center; padding: 32px"
+          style="margin: auto; text-align: center; padding: 32px; max-width: 560px"
         >
           <div style="font-size: 15px; font-weight: 600; margin-bottom: 10px">
-            已生成二进制交付文件：{{ selectedPath }}
+            📦 已生成交付文件：{{ selectedFileItem?.name || selectedPath }}
           </div>
-          <button class="btn btn-primary" @click="emit('openExternal', selectedPath)">
-            使用本机 Office / 默认程序打开查看
-          </button>
+          <div
+            v-if="selectedFileItem?.fullPath"
+            style="
+              font-size: 12px;
+              color: var(--text-muted);
+              background: var(--bg-soft, #f8fafc);
+              border: 1px solid var(--border);
+              border-radius: 6px;
+              padding: 8px 10px;
+              margin-bottom: 14px;
+              word-break: break-all;
+              text-align: left;
+              user-select: text;
+            "
+          >
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+              <strong>本地存放路径：</strong>
+              <button class="btn" style="padding: 2px 8px; font-size: 11px" @click="copyFullPath">
+                {{ copiedPath ? '✅ 已复制路径' : '📋 复制路径' }}
+              </button>
+            </div>
+            <code>{{ selectedFileItem.fullPath }}</code>
+          </div>
+          <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap">
+            <button class="btn btn-primary" @click="emit('revealInFolder', selectedPath)">
+              📁 打开文件所在位置
+            </button>
+            <button class="btn" @click="emit('openExternal', selectedPath)">
+              📝 使用本机 Word / 默认程序打开
+            </button>
+          </div>
         </div>
 
         <textarea

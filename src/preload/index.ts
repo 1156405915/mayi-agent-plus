@@ -26,6 +26,7 @@ const api: MayiDesktopApi = {
   readWorkspaceFile: (sessionId, relPath) => ipcRenderer.invoke('workspace:readFile', sessionId, relPath),
   saveWorkspaceFile: (sessionId, relPath, content) => ipcRenderer.invoke('workspace:saveFile', sessionId, relPath, content),
   openWorkspacePath: (sessionId, relPath) => ipcRenderer.invoke('workspace:openPath', sessionId, relPath),
+  revealWorkspacePath: (sessionId, relPath) => ipcRenderer.invoke('workspace:revealPath', sessionId, relPath),
   onEvent: (listener: (event: RendererEvent) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: RendererEvent): void => listener(payload)
     ipcRenderer.on('mayi:event', handler)

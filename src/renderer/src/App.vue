@@ -175,6 +175,14 @@ async function handleOpenExternal(relPath: string): Promise<void> {
 }
 
 /**
+ * 在系统文件资源管理器中打开文件所在目录并自动高亮选中该文件。
+ */
+async function handleRevealInFolder(relPath: string): Promise<void> {
+  if (!activeSessionId.value) return
+  await window.mayiApi.revealWorkspacePath(activeSessionId.value, relPath)
+}
+
+/**
  * 持久化更新模型与门禁策略配置。
  */
 async function handleSaveSettings(patch: AppSettings): Promise<void> {
@@ -372,6 +380,7 @@ onUnmounted(() => {
       @select-file="openWorkspaceFileInPane"
       @save-file="handleSaveWorkspaceFile"
       @open-external="handleOpenExternal"
+      @reveal-in-folder="handleRevealInFolder"
     />
 
     <!-- 首次启动“壳肉分离”Python 引擎底座自动下载与解压引导浮窗（仅纯净电脑首次运行出现一次，后续热更新零触发） -->
