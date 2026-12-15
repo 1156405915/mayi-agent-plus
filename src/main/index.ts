@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { AppSettings, RendererEvent } from '../shared/protocol'
+import { PythonRuntimeBootstrapService } from './python-bootstrap'
 import { PythonRuntimeBridge } from './runtime-bridge'
 import { LocalAppStore } from './store'
 import { AppAutoUpdaterService } from './updater'
@@ -72,18 +73,36 @@ app.whenReady().then(() => {
     : join(resolve(currentDir, '../..'), '.mayi-plus-data')
   const { projectRoot, runtimeEntry } = resolveRuntimePaths()
   const store = new LocalAppStore(dataRoot)
-  const bridge = new PythonRuntimeBridge(projectRoot, runtimeEntry, store, broadcast)
+  const bootstrap = new PythonRuntimeBootstrapService(store, broadcast, {
+    isPackaged: app.isPackaged,
+    projectRoot,
+    resourcesPath: process.resourcesPath
+  })
+  const bridge = new PythonRuntimeBridge(projectRoot, runtimeEntry, store, broadcast, { bootstrap })
   const updater = new AppAutoUpdaterService(store, broadcast)
 
   ipcMain.handle('settings:get', () => store.getSettings())
   ipcMain.handle('settings:save', (_e, patch: Partial<AppSettings>) => {
     const prevUrl = store.getSettings().updateUrl
     const saved = store.saveSettings(patch)
-    // 若用户修改了热更新服务器地址，立即异步触发一次新源连通性与版本探测
+    // 若用户修改了热更新服务器地址，立即异步触发一次新源连通性探测，并在引擎尚未就绪时自动重试拉取引擎
     if (saved.updateUrl && saved.updateUrl !== prevUrl) {
       void updater.checkForUpdates(true)
+      if (bootstrap.getState().status === 'error') {
+        bridge.prewarm()
+      }
     }
     return saved
+  })
+  ipcMain.handle('runtime:getState', () => bootstrap.getState())
+  ipcMain.handle('runtime:ensure', async () => {
+    try {
+      await bootstrap.ensureReady()
+      bridge.prewarm()
+    } catch {
+      // 详细错误信息已包含在 bootstrap.getState() 中返回给前端
+    }
+    return bootstrap.getState()
   })
   ipcMain.handle('updater:getState', () => updater.getState())
   ipcMain.handle('updater:check', () => updater.checkForUpdates(false))

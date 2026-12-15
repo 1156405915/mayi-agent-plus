@@ -1,4 +1,5 @@
 import { app } from 'electron'
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import electronUpdater from 'electron-updater'
@@ -193,14 +194,47 @@ export class AppAutoUpdaterService {
   }
 
   /**
-   * 立即退出当前应用并静默执行 NSIS 差分覆盖安装，完成后自动重新拉起新版客户端。
+   * 立即退出当前应用并静默执行 NSIS 轻量壳差分覆盖安装（仅几秒即可完成），
+   * 同时拉起独立置顶升级提示卡片消除重启切换空窗期，完成后自动重新拉起新版客户端。
    */
   quitAndInstall(): void {
     if (this.pollTimer) {
       clearInterval(this.pollTimer)
       this.pollTimer = null
     }
-    // isSilent = true 免去用户再点安装向导下一步，isForceRunAfter = true 装完立即自动启动新版本
+    spawnWindowsUpgradeSplash(this.state.latestVersion || '', process.pid)
+    // isSilent = true 免去用户手动点击安装向导下一步，isForceRunAfter = true 装完立即自动启动新版本
     autoUpdater.quitAndInstall(true, true)
+  }
+}
+
+/**
+ * 在 Windows 下拉起一个脱离旧主进程的轻量原生 WinForms 置顶升级进度浮窗：
+ * 当旧版窗口关闭、NSIS `/S` 在后台覆盖文件期间向用户清晰展示动态进度条，一旦检测到新版主程序启动或安装结束即自动销毁。
+ */
+function spawnWindowsUpgradeSplash(targetVersion: string, oldPid: number): void {
+  if (process.platform !== 'win32') return
+  const verText = targetVersion ? ` v${targetVersion.replace(/['"]/g, '')}` : ''
+  const psScript = [
+    'Add-Type -AssemblyName System.Windows.Forms,System.Drawing',
+    '$f=New-Object Windows.Forms.Form;$f.Text="蚂蚁 Agent Plus 升级中";$f.Size=New-Object Drawing.Size(400,135)',
+    '$f.StartPosition="CenterScreen";$f.FormBorderStyle="FixedDialog";$f.MaximizeBox=$false;$f.MinimizeBox=$false;$f.ControlBox=$false;$f.TopMost=$true;$f.BackColor=[Drawing.Color]::White',
+    `$l=New-Object Windows.Forms.Label;$l.Text="🚀 正在升级至新版${verText}，请稍候...\`r\`n正在快速更新程序组件，完成后将自动启动新版。";$l.Location=New-Object Drawing.Point(22,20);$l.Size=New-Object Drawing.Size(356,44);$l.Font=New-Object Drawing.Font("Microsoft YaHei UI",9.5);$f.Controls.Add($l)`,
+    '$p=New-Object Windows.Forms.ProgressBar;$p.Style="Marquee";$p.MarqueeAnimationSpeed=25;$p.Location=New-Object Drawing.Point(22,74);$p.Size=New-Object Drawing.Size(352,18);$f.Controls.Add($p)',
+    '$start=Get-Date;$t=New-Object Windows.Forms.Timer;$t.Interval=450',
+    `$t.Add_Tick({$el=((Get-Date)-$start).TotalSeconds;$newApp=Get-Process -ErrorAction SilentlyContinue | Where-Object {$_.Id -ne ${oldPid} -and ($_.ProcessName -like "*蚂蚁*" -or $_.MainWindowTitle -like "*蚂蚁 Agent Plus*")};$inst=Get-Process -ErrorAction SilentlyContinue | Where-Object {$_.ProcessName -like "mayi-agent-plus-setup*"};if($newApp -or ($el -gt 4 -and -not $inst) -or $el -gt 90){$t.Stop();$f.Close()}})`,
+    '$t.Start();[void]$f.ShowDialog()'
+  ].join(';')
+
+  try {
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64')
+    const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-STA', '-EncodedCommand', encoded], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    })
+    child.unref()
+  } catch {
+    // 忽略受限系统下提示框拉起异常，不影响核心安装主流程
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "mayi-agent-plus",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "蚂蚁通用智能体工作台（AgentScope 薄内核 + 离线感知标准化 + 可插拔 Skill）",
   "main": "./out/main/index.js",
@@ -17,9 +17,12 @@
     "docs:dev": "node scripts/serve-docs.mjs",
     "docs": "node scripts/serve-docs.mjs",
     "prepare:python": "node scripts/prepare-portable-python.mjs",
-    "package:dir": "node scripts/prepare-portable-python.mjs && pnpm build && electron-builder --dir",
-    "package:win": "node scripts/prepare-portable-python.mjs && pnpm build && electron-builder --win nsis --publish never",
-    "release:publish": "node scripts/publish-release.mjs"
+    "package:runtime": "node scripts/build-python-runtime-pack.mjs",
+    "package:dir": "pnpm build && electron-builder --dir",
+    "package:win": "pnpm build && electron-builder --win nsis --publish never",
+    "release:runtime": "node scripts/build-python-runtime-pack.mjs --scp ubuntu@124.221.239.20:/var/www/html/mayi-updates",
+    "release:patch": "node scripts/publish-release.mjs --bump patch --scp ubuntu@124.221.239.20:/var/www/html/mayi-updates",
+    "release:publish": "node scripts/publish-release.mjs --scp ubuntu@124.221.239.20:/var/www/html/mayi-updates"
   },
   "dependencies": {
     "dompurify": "^3.4.14",
@@ -58,14 +61,6 @@
       "out/**/*"
     ],
     "extraResources": [
-      {
-        "from": "build-python",
-        "to": "python",
-        "filter": [
-          "**/*",
-          "!**/.portable-stamp.json"
-        ]
-      },
       {
         "from": "runtime",
         "to": "runtime",

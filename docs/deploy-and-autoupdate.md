@@ -1,7 +1,8 @@
 # 服务端部署与客户端自动热更新指南
 
-本工程采用 **“客户端开箱即用离线一体包 + 自有云服务器 Nginx 差分热更新”** 生产架构：
-- **零环境依赖**：打包脚本自动将独立可重定位 Python 3.12、AgentScope 薄内核、RapidOCR 及全套技能内置进安装包，终端用户电脑**无需安装 Python**。
+本工程采用商业级 **“壳肉分离（轻量客户端极速壳 + 自有云服务器 Nginx 按需初始化 Python 底座 + 秒级差分热更新）”** 生产架构：
+- **安装包轻巧极速（~75 MB）**：主程序 `setup.exe` 仅包含 Electron 工作台界面及我们自研的 `runtime/`、`packages/doc_engine/`、`skills/` 轻量源码（不再捆绑 1.46 万个零散第三方 Python 文件），**点击“重启升级”从过去 5 分钟骤降至 `3 ~ 5 秒` 瞬间完成**！
+- **零环境依赖（纯净客户电脑开箱即用）**：客户电脑**无需预装任何 Python**。首次打开软件时，客户端自动从你的 Nginx 更新目录流式下载一次 `python-runtime-win32-x64-v1.tar.gz`，高速解压至独立缓存区 `%LOCALAPPDATA%\mayi-agent-plus\python-runtime\v1\` 并永久复用——**后续无论升级多少个版本，均无需再次下载或重装 Python 底座**！
 - **零服务器算力成本**：几百 MB 的招标 PDF/Excel 解析与 Word 真实排版测页均在用户本机完成，商业标书不外传；云服务器仅需一个几 MB 内存的 Nginx 静态目录托管更新包。
 - **`blockmap` 极速差分升级**：当你修改前端界面、升级青天质检规则或更新 Python 脚本并发出新版本后，已安装的客户端会自动对比 `.blockmap` 块哈希，**通过 HTTP Range 请求在后台仅下载变动的几 MB 数据块**，下载完毕后在左下角提示一键重启生效（或关闭软件时静默完成覆盖升级）。
 
@@ -46,35 +47,27 @@ sequenceDiagram
 
 ---
 
-## 三、第 2 步：首次打包并上传首发版（如 `v0.1.0`）
+## 三、第 2 步：首次发布（上传独立 Python 底座包 + 首发轻量客户端）
 
-在你本地开发机 `D:\project-test\mayi-agent-plus` 目录下执行一键发布脚本（首次指定你的服务器地址）：
-
-```powershell
-node scripts/publish-release.mjs --version 0.1.0 --url https://你的域名或IP/mayi-updates/
-```
-
-命令执行完成后，`release/` 目录会生成 4 个核心文件：
-1. `mayi-agent-plus-setup-0.1.0.exe`：发给用户的首发安装包（纯英文文件名，彻底规避 Linux Nginx 中文空格 URL 404 问题，安装后桌面快捷方式仍为中文 **“蚂蚁 Agent Plus”**）；
-2. `mayi-agent-plus-setup-0.1.0.exe.blockmap`：块级哈希映射表（供后续差分热更比对）；
-3. `latest.yml`：当前最新版本号、文件名与 SHA-512 校验清单；
-4. `index.html`：自动生成的网页下载中心页面（同事在浏览器打开 `https://你的域名或IP/mayi-updates/` 即可直接点击按钮下载安装包）。
-
-如果你本机已配置服务器 SSH 免密登录，可直接追加 `--scp` 一键上传：
-```powershell
-node scripts/publish-release.mjs --version 0.1.0 --url https://你的域名或IP/mayi-updates/ --scp root@你的服务器IP:/var/www/mayi-updates
-```
-（若用宝塔面板或 Xftp 手动上传，只需把上述 4 个文件拖入 `/var/www/mayi-updates/` 即可。）
+1. **构建并上传独立 Python 底座包（仅首次或修改 `requirements.txt` 时执行一次！）**：
+   ```powershell
+   node scripts/build-python-runtime-pack.mjs --scp ubuntu@124.221.239.20:/var/www/html/mayi-updates
+   ```
+2. **打包并发布轻量客户端安装包（或首次加 `--with-runtime` 一条命令同时发两个包）**：
+   ```powershell
+   node scripts/publish-release.mjs --version 0.2.0 --url http://124.221.239.20:8090/mayi-updates/ --scp ubuntu@124.221.239.20:/var/www/html/mayi-updates
+   ```
 
 ---
 
-## 四、第 3 步：后续日常更新发版（客户端自动监听下载）
+## 四、第 3 步：后续日常更新发版（秒级打包、秒级重启热更！）
 
-后续无论你修改了 Vue 界面、`runtime/` 代码还是升级了 `skills/document-authoring` 青天质检规则，只需执行**一行命令**即可完成版本号自增、增量打包与原子发布：
+后续无论你修改了 Vue 界面、`runtime/*.py`、`packages/doc_engine/*.py` 还是升级了 `skills/document-authoring` 青天质检规则，**完全不需要重打 Python 底座包**，只需执行一行命令：
 
 ```powershell
-# 自动将版本号从 0.1.0 升为 0.1.1，打包并按原子顺序（先传 .exe/.blockmap，最后覆盖 latest.yml）发布到服务器
-node scripts/publish-release.mjs --bump patch --scp root@你的服务器IP:/var/www/mayi-updates
+# 自动把版本号 +1，15 秒打出轻量安装包并原子上传至服务器
+pnpm release:patch
+# 等价于：node scripts/publish-release.mjs --bump patch --scp ubuntu@124.221.239.20:/var/www/html/mayi-updates
 ```
 
 ### 客户端侧的用户体验

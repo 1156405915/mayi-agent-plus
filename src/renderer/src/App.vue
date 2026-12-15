@@ -5,6 +5,7 @@ import type {
   AppUpdateState,
   ChatMessage,
   CognitiveStep,
+  PythonRuntimeState,
   SessionRecord,
   WorkspaceFileItem
 } from '@shared/protocol'
@@ -42,6 +43,10 @@ const activityLabel = ref('')
 const updateState = ref<AppUpdateState>({
   status: 'idle',
   currentVersion: '0.1.0'
+})
+const runtimeState = ref<PythonRuntimeState>({
+  status: 'ready',
+  runtimeVersion: 'v1'
 })
 
 let unsubscribeEvents: (() => void) | null = null
@@ -196,9 +201,23 @@ async function handleInstallUpdate(): Promise<void> {
   await window.mayiApi.quitAndInstallUpdate()
 }
 
+/**
+ * 手动重试下载并初始化 AppData 独立 Python 引擎底座。
+ */
+async function handleRetryRuntime(): Promise<void> {
+  runtimeState.value = { ...runtimeState.value, status: 'downloading', errorMessage: undefined }
+  runtimeState.value = await window.mayiApi.ensurePythonRuntime()
+}
+
 onMounted(async () => {
   settings.value = await window.mayiApi.getSettings()
   updateState.value = await window.mayiApi.getUpdateState()
+  runtimeState.value = await window.mayiApi.getRuntimeState()
+  if (runtimeState.value.status === 'checking') {
+    void window.mayiApi.ensurePythonRuntime().then((st) => {
+      runtimeState.value = st
+    })
+  }
   sessions.value = await window.mayiApi.listSessions()
   if (sessions.value.length === 0) {
     await handleCreateSession()
@@ -256,6 +275,8 @@ onMounted(async () => {
       }
     } else if (event.type === 'updater.status') {
       updateState.value = event.state
+    } else if (event.type === 'runtime.status') {
+      runtimeState.value = event.state
     }
   })
 })
@@ -352,6 +373,72 @@ onUnmounted(() => {
       @save-file="handleSaveWorkspaceFile"
       @open-external="handleOpenExternal"
     />
+
+    <!-- 首次启动“壳肉分离”Python 引擎底座自动下载与解压引导浮窗（仅纯净电脑首次运行出现一次，后续热更新零触发） -->
+    <div
+      v-if="runtimeState.status === 'downloading' || runtimeState.status === 'extracting' || runtimeState.status === 'error'"
+      class="modal-mask"
+    >
+      <div class="modal-card" style="max-width: 470px">
+        <template v-if="runtimeState.status === 'downloading'">
+          <h3 style="margin: 0 0 8px; font-size: 16px">
+            ⚙️ 首次初始化本地文档与 OCR 引擎 ({{ runtimeState.runtimeVersion }})
+          </h3>
+          <p style="margin: 0 0 14px; font-size: 13px; color: var(--text-muted); line-height: 1.6">
+            正在从更新服务器自动配置独立 Python 智能体底座至系统缓存目录。<strong>仅新电脑首次打开需执行一次</strong>，后续所有软件版本升级均直接秒级复用，无需重复下载。
+          </p>
+          <div style="height: 8px; background: #e2e8f0; border-radius: 999px; overflow: hidden">
+            <div
+              :style="{
+                width: `${runtimeState.percent ?? 2}%`,
+                height: '100%',
+                background: '#2563eb',
+                transition: 'width 0.2s'
+              }"
+            />
+          </div>
+          <div
+            style="
+              display: flex;
+              justify-content: space-between;
+              margin-top: 8px;
+              font-size: 12px;
+              color: var(--text-muted);
+            "
+          >
+            <span>
+              已下载 {{ runtimeState.transferredMb ?? 0 }} MB
+              <template v-if="runtimeState.totalMb"> / {{ runtimeState.totalMb }} MB</template>
+            </span>
+            <span>
+              <template v-if="runtimeState.speedMbPerSec">{{ runtimeState.speedMbPerSec }} MB/s · </template>
+              {{ runtimeState.percent ?? 0 }}%
+            </span>
+          </div>
+        </template>
+
+        <template v-else-if="runtimeState.status === 'extracting'">
+          <h3 style="margin: 0 0 8px; font-size: 16px">📦 正在本地部署并自检引擎组件...</h3>
+          <p style="margin: 0 0 14px; font-size: 13px; color: var(--text-muted); line-height: 1.6">
+            下载已完成，正在高速解压至 AppData 独立运行时区并执行离线自检（约需 10~20 秒），完成后自动进入工作台...
+          </p>
+          <div style="height: 8px; background: #dbeafe; border-radius: 999px; overflow: hidden">
+            <div style="width: 100%; height: 100%; background: #2563eb" />
+          </div>
+        </template>
+
+        <template v-else>
+          <h3 style="margin: 0 0 8px; font-size: 16px; color: #dc2626">⚠️ 本地智能体引擎初始化未完成</h3>
+          <p style="margin: 0 0 14px; font-size: 13px; color: var(--text-muted); line-height: 1.6; word-break: break-all">
+            {{ runtimeState.errorMessage || '无法连接引擎更新服务器，请检查网络连接或更新源配置。' }}
+          </p>
+          <div style="display: flex; justify-content: flex-end; gap: 8px">
+            <button class="btn" @click="showSettings = true">⚙️ 修改服务器地址</button>
+            <button class="btn btn-primary" @click="handleRetryRuntime">🔄 立即重试初始化</button>
+          </div>
+        </template>
+      </div>
+    </div>
 
     <SettingsModal
       :visible="showSettings"

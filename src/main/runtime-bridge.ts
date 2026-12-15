@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import type { ChatMessage, CognitiveStep, RendererEvent, ToolExecutionRecord } from '../shared/protocol'
 import { DaemonSupervisor, type DaemonSupervisorOptions } from './daemon-supervisor'
+import { getReadyManagedPythonExecutable, type PythonRuntimeBootstrapService } from './python-bootstrap'
 import type { LocalAppStore } from './store'
 import { ThrottledMessageSink } from './stream-throttle'
 import { validateSourceDirectory } from './workspace-guard'
@@ -14,6 +15,7 @@ export type RuntimeExecutionMode = 'daemon' | 'oneshot'
 export interface RuntimeBridgeOptions {
   mode?: RuntimeExecutionMode
   daemonOptions?: DaemonSupervisorOptions
+  bootstrap?: PythonRuntimeBootstrapService
 }
 
 /**
@@ -48,19 +50,20 @@ export function resolvePythonExecutable(projectRoot: string): string {
   const unixRel = join('.venv', 'bin', 'python')
   const rel = process.platform === 'win32' ? winRel : unixRel
 
-  // 打包态优先命中随安装包内置的便携可重定位 Python（resources/python/python.exe），无需客户机预装环境。
+  // 优先顺序：显式环境变量 -> 离线内置便携目录 -> AppData 壳肉分离独立 Python 底座 -> 本地开发 .venv（不盲目回退系统裸 python 以防命中 Win11 商店假桩）
+  const managedAppDataExe = getReadyManagedPythonExecutable()
   const candidates = [
     process.env.MAYI_PYTHON_EXECUTABLE,
     portableExe,
+    managedAppDataExe,
     join(projectRoot, rel),
-    join(resolve(projectRoot, '..', 'mayi-agent'), rel),
-    'python'
+    join(resolve(projectRoot, '..', 'mayi-agent'), rel)
   ].filter((item): item is string => Boolean(item))
 
   for (const cand of candidates) {
-    if (cand === 'python' || existsSync(cand)) return cand
+    if (existsSync(cand)) return cand
   }
-  throw new Error('未找到可用的 Python 运行环境，请先执行 pnpm setup:python')
+  throw new Error('本地 Python 智能体引擎尚未就绪，请等待首次自动初始化完成或点击重试')
 }
 
 /**
@@ -121,6 +124,7 @@ export function resolveRuntimeMode(explicit?: RuntimeExecutionMode): RuntimeExec
 export class PythonRuntimeBridge {
   private readonly mode: RuntimeExecutionMode
   private readonly supervisor: DaemonSupervisor | null
+  private readonly bootstrap?: PythonRuntimeBootstrapService
   private readonly activeProcesses = new Map<string, ChildProcessWithoutNullStreams>()
 
   constructor(
@@ -131,6 +135,7 @@ export class PythonRuntimeBridge {
     options: RuntimeBridgeOptions = {}
   ) {
     this.mode = resolveRuntimeMode(options.mode)
+    this.bootstrap = options.bootstrap
     this.supervisor =
       this.mode === 'daemon'
         ? new DaemonSupervisor(projectRoot, runtimeEntry, options.daemonOptions)
@@ -138,9 +143,20 @@ export class PythonRuntimeBridge {
   }
 
   /**
-   * 应用就绪后在后台静默预热常驻 Python 守护进程（`oneshot` 模式下为空操作）。
+   * 应用就绪后先确保 AppData Python 底座初始化完成（已存在时 0ms 通过，纯净客户机首次启动时自动从服务器拉取解压），随后后台静默预热常驻守护进程。
    */
   prewarm(): void {
+    if (this.bootstrap && !this.bootstrap.detectImmediatePython()) {
+      void this.bootstrap
+        .ensureReady()
+        .then(() => {
+          this.supervisor?.prewarm()
+        })
+        .catch(() => {
+          // 错误状态已由 bootstrap 实时广播给前端初始化引导卡片展示
+        })
+      return
+    }
     this.supervisor?.prewarm()
   }
 
@@ -322,6 +338,16 @@ export class PythonRuntimeBridge {
         this.emitToRenderer({ type: 'session.updated', session })
       } catch {
         // 会话在运行期间已被用户主动删除时忽略状态回写
+      }
+    }
+
+    if (this.bootstrap) {
+      try {
+        await this.bootstrap.ensureReady()
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        finalizeAssistantState(false, `⚠️ 本地智能体引擎尚未初始化完成：${msg}`, true)
+        return
       }
     }
 

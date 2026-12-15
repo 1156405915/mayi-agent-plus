@@ -2,12 +2,13 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { buildPythonRuntimePack } from './build-python-runtime-pack.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pkgPath = join(root, 'package.json')
 
 /**
- * 解析命令行键值参数（支持 --version 0.2.0 / --bump patch / --url https://... / --scp root@ip:/path）。
+ * 解析命令行键值参数（支持 --version 0.2.0 / --bump patch / --url https://... / --scp ubuntu@ip:/path / --with-runtime）。
  */
 function parseArgs(argv) {
   const out = {}
@@ -49,7 +50,7 @@ function runStep(label, command, args) {
 }
 
 /**
- * 生成极简下载引导页 release/index.html，方便新用户在浏览器访问更新目录时一键下载最新完整安装包。
+ * 生成极简下载引导页 release/index.html，方便新用户在浏览器访问更新目录时一键下载最新轻量安装包。
  */
 function writeDownloadLandingPage(releaseDir, version, setupFileName) {
   const html = `<!doctype html>
@@ -68,9 +69,9 @@ function writeDownloadLandingPage(releaseDir, version, setupFileName) {
 </head>
 <body>
   <div class="card">
-    <div class="ver">最新版本 v${version}</div>
+    <div class="ver">最新版本 v${version}（极速轻量壳）</div>
     <h2 style="margin: 0 0 8px;">🐜 蚂蚁 Agent Plus</h2>
-    <div class="hint">内置离线 Python 3.12 文档标准化引擎与合肥青天评标质检体系，安装后自动监听服务器后续版本并支持后台增量升级。</div>
+    <div class="hint">采用商业级“壳肉分离”架构：安装包轻巧秒装，首次启动自动配置独立 Python 3.12 文档与合肥青天评标质检引擎，后续所有版本热更新秒级重启生效。</div>
     <a class="btn" href="./${setupFileName}">下载 Windows 安装包 (.exe)</a>
   </div>
 </body>
@@ -98,12 +99,17 @@ function main() {
   writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8')
   const version = pkg.version
   const publishUrl = pkg.build?.publish?.[0]?.url || ''
-  console.log(`[Release] 目标发版号: v${version} | 热更新服务器地址: ${publishUrl}`)
+  console.log(`[Release] 目标发版号: v${version}（轻量壳肉分离版）| 热更新服务器地址: ${publishUrl}`)
 
-  // 2. 准备便携可重定位 Python + 编译前端主进程 + 生成 NSIS 安装包与 .blockmap 差分索引
-  runStep('准备便携 Python', 'node', ['scripts/prepare-portable-python.mjs'])
+  // 2. 可选：仅当显式传入 --with-runtime 时一并重新构建独立 Python 底座压缩包
+  let runtimePack = null
+  if (args['with-runtime'] === 'true') {
+    runtimePack = buildPythonRuntimePack()
+  }
+
+  // 3. 编译前端主进程 + 生成轻量 NSIS 安装包（不再捆绑 1.46 万个 Python 文件，极速出包）
   runStep('TypeScript 与前端构建', 'pnpm', ['build'])
-  runStep('打包 NSIS 安装器与差分包', 'pnpm', ['exec', 'electron-builder', '--win', 'nsis', '--publish', 'never'])
+  runStep('打包轻量 NSIS 安装器与差分包', 'pnpm', ['exec', 'electron-builder', '--win', 'nsis', '--publish', 'never'])
 
   const releaseDir = join(root, 'release')
   const setupName = `mayi-agent-plus-setup-${version}.exe`
@@ -116,31 +122,29 @@ function main() {
     }
   }
   writeDownloadLandingPage(releaseDir, version, setupName)
-  console.log(`\n[Release] 本地打包完成！核心上传产物位于 release/ 目录：`)
-  console.log(`  1. release/${setupName}`)
-  console.log(`  2. release/${blockmapName}  (供旧客户端只下载几MB差异块)`)
+  console.log(`\n[Release] 轻量安装包打包完成！核心上传产物位于 release/ 目录：`)
+  console.log(`  1. release/${setupName}  (轻量主程序壳 + 最新 runtime/packages/skills 代码)`)
+  console.log(`  2. release/${blockmapName}  (供旧客户端仅下载差异块，几秒完成重启升级)`)
   console.log(`  3. release/${latestYml}  (版本元数据索引，务必最后上传！)`)
   console.log(`  4. release/index.html  (浏览器网页下载引导页)`)
+  if (runtimePack) {
+    console.log(`  5. release/${runtimePack.archiveName}  (独立 Python 底座包，${runtimePack.sizeMb} MB)`)
+  }
 
-  // 3. 若传入 --scp root@server_ip:/var/www/mayi-updates，按原子顺序上传（先传大文件，最后覆盖 latest.yml）
+  // 4. 若传入 --scp ubuntu@server_ip:/var/www/html/mayi-updates，按原子顺序上传
   if (args.scp) {
     const target = args.scp.trim().replace(/\/+$/, '')
-    runStep(
-      '上传安装包与差分块（第1步：先传实体文件）',
-      'scp',
-      [
-        join(releaseDir, setupName),
-        join(releaseDir, blockmapName),
-        join(releaseDir, 'index.html'),
-        `${target}/`
-      ]
-    )
-    runStep(
-      '原子切换最新版本索引（第2步：最后覆盖 latest.yml）',
-      'scp',
-      [join(releaseDir, latestYml), `${target}/`]
-    )
-    console.log(`\n✅ v${version} 已成功原子发布至服务器 ${target}！所有在线客户端将在后台自动监听并增量下载升级。`)
+    const uploadFiles = [
+      join(releaseDir, setupName),
+      join(releaseDir, blockmapName),
+      join(releaseDir, 'index.html')
+    ]
+    if (runtimePack) {
+      uploadFiles.push(runtimePack.archivePath)
+    }
+    runStep('上传轻量安装包与差分块（第1步：先传实体文件）', 'scp', [...uploadFiles, `${target}/`])
+    runStep('原子切换最新版本索引（第2步：最后覆盖 latest.yml）', 'scp', [join(releaseDir, latestYml), `${target}/`])
+    console.log(`\n✅ v${version} 已成功原子发布至服务器 ${target}！客户端热更新重启仅需数秒即可完成。`)
   }
 }
 

@@ -51,6 +51,20 @@ export interface AppUpdateState {
   checkedAt?: number
 }
 
+export type PythonRuntimeStatusKind = 'checking' | 'downloading' | 'extracting' | 'ready' | 'error'
+
+export interface PythonRuntimeState {
+  status: PythonRuntimeStatusKind
+  runtimeVersion: string
+  percent?: number
+  transferredMb?: number
+  totalMb?: number
+  speedMbPerSec?: number
+  pythonPath?: string
+  sourceUrl?: string
+  errorMessage?: string
+}
+
 export interface CognitiveStep {
   id: string
   title: string
@@ -116,10 +130,13 @@ export type RendererEvent =
   | { type: 'subagent.status'; sessionId: string; id: string; title: string; status: string }
   | { type: 'activity.status'; sessionId: string; label: string }
   | { type: 'updater.status'; state: AppUpdateState }
+  | { type: 'runtime.status'; state: PythonRuntimeState }
 
 export interface MayiDesktopApi {
   getSettings(): Promise<AppSettings>
   saveSettings(patch: Partial<AppSettings>): Promise<AppSettings>
+  getRuntimeState(): Promise<PythonRuntimeState>
+  ensurePythonRuntime(): Promise<PythonRuntimeState>
   getUpdateState(): Promise<AppUpdateState>
   checkForUpdates(): Promise<AppUpdateState>
   quitAndInstallUpdate(): Promise<void>
